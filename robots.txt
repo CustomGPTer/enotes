@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://customgpter.github.io/enotes/sitemap.xml
