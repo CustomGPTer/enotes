@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_desc">Quick buttons to start a note, checklist, voice note, scan or photo. Never shows your notes.</string>
+    <string name="tile_label">New note</string>
+</resources>

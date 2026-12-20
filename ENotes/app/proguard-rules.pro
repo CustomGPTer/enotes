@@ -1,0 +1,8 @@
+-keepattributes *Annotation*, InnerClasses
+-keep,includedescriptorclasses class uk.jj.enotes.**$$serializer { *; }
+-keepclassmembers class uk.jj.enotes.** { *** Companion; }
+-keepclasseswithmembers class uk.jj.enotes.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep class org.bouncycastle.crypto.generators.Argon2BytesGenerator { *; }
+-keep class org.bouncycastle.crypto.params.Argon2Parameters** { *; }
+-dontwarn org.bouncycastle.**
+-dontwarn javax.naming.**

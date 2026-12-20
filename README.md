@@ -8,6 +8,29 @@
 
 <p align="center"><img src="screens/enotes-1.webp" width="180" alt="ENotes home screen with notes and checklists"> <img src="screens/enotes-2.webp" width="180" alt="ENotes note with a checklist, a link and a reminder"> <img src="screens/enotes-3.webp" width="180" alt="ENotes note with a photo and an S Pen drawing"> <img src="screens/enotes-4.webp" width="180" alt="ENotes wrong tries log with a front-camera photo"></p>
 
+## Open source
+
+ENotes is free and open source under the [GNU GPL version 3](LICENSE), with the additional terms in [NOTICE](NOTICE). Anyone can read the code, check what it does and build it themselves.
+
+- **Source code:** the [`ENotes/`](ENotes/) folder.
+- **How it is secured:** [SECURITY.md](SECURITY.md) explains what it protects against and how.
+- **Every release is checked:** the [Verify release](../../actions/workflows/verify.yml) workflow builds ENotes from this code and confirms the published APK matches it file for file (apart from its signature).
+- **Forks are welcome,** but they must keep the credit "Based on ENotes by Jonathan Jackson – torusapps.com" in their About screen, use their own name and icon, and stay under GPL-3.0.
+- **Questions and ideas:** [Torus Apps community](https://github.com/CustomGPTer/torus-community/discussions).
+
+### Build it yourself
+
+JDK 21 and the Android SDK:
+
+```
+cd ENotes
+echo "sdk.dir=/path/to/android-sdk" > local.properties
+./gradlew :app:assembleRelease
+python3 ../.github/verify_apk.py ENotes.apk app/build/outputs/apk/release/app-release-unsigned.apk
+```
+
+Without the signing files the build is left unsigned. The last line compares your build with an APK downloaded from torusapps.com or the Releases page.
+
 ## About ENotes
 
 ENotes encrypts every note, checklist, photo, scan, drawing and recording on your phone, with S Pen drawing, PDFs, templates and reminders. It has no internet permission, so nothing in it can be sent anywhere by itself. From version 1.1 it has the same lock protections as [LockBox](https://torusapps.com/lockbox/), Torus Apps' encrypted private folder.

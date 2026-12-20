@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Note sheet -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M39,30h28c3.3,0 6,2.7 6,6v36c0,3.3 -2.7,6 -6,6h-28c-3.3,0 -6,-2.7 -6,-6v-36c0,-3.3 2.7,-6 6,-6z" />
+    <!-- Lines -->
+    <path android:fillColor="#FF3D6BFF" android:pathData="M40,39h26a2,2 0 0 1 0,4h-26a2,2 0 0 1 0,-4z" />
+    <path android:fillColor="#FFB4C6FF" android:pathData="M40,47h26a2,2 0 0 1 0,4h-26a2,2 0 0 1 0,-4z" />
+    <path android:fillColor="#FFB4C6FF" android:pathData="M40,55h14a2,2 0 0 1 0,4h-14a2,2 0 0 1 0,-4z" />
+    <!-- Padlock badge: white ring, blue disc, white lock -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M58,72a14,14 0 1,0 28,0a14,14 0 1,0 -28,0z" />
+    <path android:fillColor="#FF2A4FD6" android:pathData="M61,72a11,11 0 1,0 22,0a11,11 0 1,0 -22,0z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M66.5,72.5c0,-0.8 0.7,-1.5 1.5,-1.5h8c0.8,0 1.5,0.7 1.5,1.5v5c0,0.8 -0.7,1.5 -1.5,1.5h-8c-0.8,0 -1.5,-0.7 -1.5,-1.5z" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2" android:fillColor="#00000000" android:pathData="M68.8,71v-2.2a3.2,3.2 0 0 1 6.4,0v2.2" />
+</vector>
