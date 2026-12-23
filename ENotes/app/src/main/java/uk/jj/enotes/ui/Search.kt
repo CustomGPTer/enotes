@@ -61,18 +61,19 @@ data class Hit(val note: Note, val score: Int, val snippet: String)
 
 /** Searches title, text and tags. Every word must match somewhere. Title matches rank first. */
 fun searchNotes(notes: List<Note>, query: String): List<Hit> {
-    val words = query.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+    val words = query.split(Regex("\\s+")).filter { it.isNotBlank() }
     if (words.isEmpty()) return emptyList()
     return notes.mapNotNull { n ->
-        val title = n.title.lowercase(); val body = n.doc.plainWithMarkers(); val lower = body.lowercase()
-        val tags = (n.tags + n.attachments.map { it.name }).joinToString(" ").lowercase()
+        // Compared without changing case first: in some languages that changes how long the text is, and every position after it.
+        val body = n.doc.plainWithMarkers()
+        val tags = (n.tags + n.attachments.map { it.name }).joinToString(" ")
         var score = 0
         for (w in words) {
-            val s = (if (w in title) 10 else 0) + (if (w in tags) 6 else 0) + (if (w in lower) 2 else 0)
+            val s = (if (n.title.contains(w, true)) 10 else 0) + (if (tags.contains(w, true)) 6 else 0) + (if (body.contains(w, true)) 2 else 0)
             if (s == 0) return@mapNotNull null
             score += s
         }
-        val first = words.map { lower.indexOf(it) }.filter { it >= 0 }.minOrNull()
+        val first = words.map { body.indexOf(it, ignoreCase = true) }.filter { it >= 0 }.minOrNull()
         val snippet = if (first == null) body.take(120) else {
             val a = (first - 40).coerceAtLeast(0)
             (if (a > 0) "…" else "") + body.substring(a, (first + 100).coerceAtMost(body.length)).replace('\n', ' ')
@@ -82,11 +83,10 @@ fun searchNotes(notes: List<Note>, query: String): List<Hit> {
 }
 
 fun highlight(text: String, query: String, colour: Color): AnnotatedString = buildAnnotatedString {
-    val words = query.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
-    val lower = text.lowercase()
+    val words = query.split(Regex("\\s+")).filter { it.isNotBlank() }
     var i = 0
     while (i < text.length) {
-        val m = words.mapNotNull { w -> lower.indexOf(w, i).takeIf { it >= 0 }?.let { it to w.length } }.minByOrNull { it.first }
+        val m = words.mapNotNull { w -> text.indexOf(w, i, ignoreCase = true).takeIf { it >= 0 }?.let { it to w.length } }.minByOrNull { it.first }
         if (m == null) { append(text.substring(i)); break }
         append(text.substring(i, m.first))
         withStyle(SpanStyle(background = colour, fontWeight = FontWeight.SemiBold)) { append(text.substring(m.first, m.first + m.second)) }

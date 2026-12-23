@@ -124,6 +124,42 @@ private sealed interface Cell {
     data object Empty : Cell
 }
 
+/**
+ * The home list, in order, with its headings. Sorted by title, notes go under their first letter (accents ignored), with
+ * everything that doesn't start with a letter together at the top and locked notes together at the end.
+ */
+private fun homeCells(title: String, notes: List<Note>, sortBy: SortBy, hidden: (Note) -> Boolean, now: Long = System.currentTimeMillis()): List<Cell> {
+    val groups = homeGroups(notes, sortBy, hidden, now)
+    val out = mutableListOf<Cell>(Cell.Header(title, notes.size))
+    groups.forEach { (name, list) -> out += Cell.Group(name); list.forEach { out += Cell.Item(it) } }
+    if (notes.isEmpty()) out += Cell.Empty
+    return out
+}
+
+/** Heading and notes, in order. No heading ever appears twice. */
+fun homeGroups(notes: List<Note>, sortBy: SortBy, hidden: (Note) -> Boolean, now: Long = System.currentTimeMillis()): List<Pair<String, List<Note>>> {
+    fun letter(n: Note): String {
+        if (hidden(n)) return "Locked"
+        val first = java.text.Normalizer.normalize(n.displayTitle, java.text.Normalizer.Form.NFD).firstOrNull() ?: return "#"
+        return if (first.isLetter()) first.uppercase().take(1) else "#"
+    }
+    val sorted = when (sortBy) {
+        SortBy.Modified -> notes.sortedByDescending { it.modified }
+        SortBy.Created -> notes.sortedByDescending { it.created }
+        SortBy.Title -> notes.sortedWith(compareBy<Note>({ if (hidden(it)) 2 else if (letter(it) == "#") 0 else 1 }, { letter(it) }, { if (hidden(it)) "" else it.displayTitle.lowercase() }).thenByDescending { it.modified })
+    }
+    val groups = LinkedHashMap<String, MutableList<Note>>()
+    sorted.forEach { n ->
+        val g = if (n.pinned) "Pinned" else when (sortBy) {
+            SortBy.Title -> letter(n)
+            SortBy.Created -> timelineGroup(n.created, now)
+            SortBy.Modified -> timelineGroup(n.modified, now)
+        }
+        groups.getOrPut(g) { mutableListOf() } += n
+    }
+    return (groups.entries.filter { it.key == "Pinned" } + groups.entries.filter { it.key != "Pinned" }).map { it.key to it.value }
+}
+
 fun scopeTitle(scope: Scope, folders: List<Folder>): String = when (scope) {
     Scope.All -> "All notes"
     Scope.Favourites -> "Favourites"
@@ -150,41 +186,26 @@ fun HomeScreen(nav: Nav, scope: Scope, onScope: (Scope) -> Unit, onOpen: (Note) 
     var confirmDelete by remember { mutableStateOf(false) }
     var templates by remember { mutableStateOf(false) }
 
-    val visible = remember(notes, scope, folders) {
+    // An action on notes that are still locked: ask first, then do it.
+    var locked by remember { mutableStateOf<Pair<Set<String>, () -> Unit>?>(null) }
+    fun unlocked(ids: Set<String>, then: () -> Unit) { val l = model.locksOn(ids); if (l.isEmpty()) then() else locked = l to then }
+    val opened by model.openedLocked.collectAsState()
+
+    val visible = remember(notes, scope, folders, opened) {
         notes.filter { !it.isDeleted }.filter { n ->
             when (scope) {
                 Scope.All -> true
                 Scope.Favourites -> n.favourite
                 Scope.Unfiled -> n.folderId == null
                 is Scope.InFolder -> n.folderId in model.folderAndChildren(scope.folderId)
-                is Scope.WithTag -> scope.tag in n.tags
+                // A locked note is not listed under its tags, because that would give the tag away.
+                is Scope.WithTag -> scope.tag in n.tags && model.needsExtraUnlock(n) == null
                 is Scope.Smart -> scope.kind.matches(n)
             }
         }
     }
-    val sorted = remember(visible, settings.sortBy) {
-        when (settings.sortBy) {
-            SortBy.Modified -> visible.sortedByDescending { it.modified }
-            SortBy.Created -> visible.sortedByDescending { it.created }
-            SortBy.Title -> visible.sortedBy { it.displayTitle.lowercase() }
-        }
-    }
-    val cells = remember(sorted, scope, folders, settings.sortBy) {
-        val out = mutableListOf<Cell>(Cell.Header(scopeTitle(scope, folders), sorted.size))
-        val pinned = sorted.filter { it.pinned }
-        if (pinned.isNotEmpty()) { out += Cell.Group("Pinned"); pinned.forEach { out += Cell.Item(it) } }
-        var last: String? = null
-        sorted.filterNot { it.pinned }.forEach { n ->
-            val g = when (settings.sortBy) {
-                SortBy.Title -> n.displayTitle.firstOrNull()?.uppercaseChar()?.let { if (it.isLetter()) it.toString() else "#" } ?: "#"
-                SortBy.Created -> timelineGroup(n.created)
-                SortBy.Modified -> timelineGroup(n.modified)
-            }
-            if (g != last) { out += Cell.Group(g); last = g }
-            out += Cell.Item(n)
-        }
-        if (sorted.isEmpty()) out += Cell.Empty
-        out
+    val cells = remember(visible, scope, folders, settings.sortBy, opened) {
+        homeCells(scopeTitle(scope, folders), visible, settings.sortBy, { model.needsExtraUnlock(it) != null })
     }
 
     val cols = when (settings.homeView) { HomeView.Grid -> 3; else -> 1 }
@@ -216,7 +237,7 @@ fun HomeScreen(nav: Nav, scope: Scope, onScope: (Scope) -> Unit, onOpen: (Note) 
                 verticalArrangement = Arrangement.spacedBy(if (settings.homeView == HomeView.Grid) 4.dp else 8.dp),
                 modifier = Modifier.fillMaxSize().statusBarsPadding(),
             ) {
-                items(cells, key = { when (it) { is Cell.Header -> "h"; is Cell.Group -> "g" + it.name; is Cell.Item -> it.note.id; Cell.Empty -> "e" } },
+                items(cells, key = { when (it) { is Cell.Header -> "h"; is Cell.Group -> "g:" + it.name; is Cell.Item -> it.note.id; Cell.Empty -> "e" } },
                     span = { if (it is Cell.Item) androidx.compose.foundation.lazy.grid.GridItemSpan(1) else GridItemSpan(maxLineSpan) }) { cell ->
                     when (cell) {
                         is Cell.Header -> Column {
@@ -227,8 +248,8 @@ fun HomeScreen(nav: Nav, scope: Scope, onScope: (Scope) -> Unit, onOpen: (Note) 
                             ToolRow(selecting, selected.size,
                                 onMenu = { cs.launch { drawer.open() } }, onSearch = { nav.push(Route.Search) }, onView = { viewMenu = true },
                                 viewMenu = viewMenu, onViewDismiss = { viewMenu = false },
-                                onCancelSelect = { selected = emptySet() }, onSelectAll = { selected = sorted.map { it.id }.toSet() })
-                            if (!selecting) TriesBanner(onSee = { nav.push(Route.WrongTries) })
+                                onCancelSelect = { selected = emptySet() }, onSelectAll = { selected = visible.map { it.id }.toSet() })
+                            if (!selecting) { NotebookNotices(); TriesBanner(onSee = { nav.push(Route.WrongTries) }) }
                         }
                         is Cell.Group -> Text(cell.name, style = MaterialTheme.typography.titleMedium, color = c.text,
                             modifier = Modifier.padding(start = 8.dp, top = 22.dp, bottom = 8.dp))
@@ -274,9 +295,9 @@ fun HomeScreen(nav: Nav, scope: Scope, onScope: (Scope) -> Unit, onOpen: (Note) 
                     Box(Modifier.size(46.dp).shadow(6.dp, CircleShape).clip(CircleShape).background(c.card).clickable { templates = true },
                         contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Dashboard, "New from a template", tint = c.accent, modifier = Modifier.size(22.dp)) }
                     Spacer(Modifier.height(12.dp))
-                    Box(Modifier.size(64.dp).shadow(10.dp, CircleShape, spotColor = c.accent).clip(CircleShape).background(c.accent)
+                    Box(Modifier.size(64.dp).shadow(10.dp, CircleShape, spotColor = c.accent).clip(CircleShape).background(c.accentFill)
                         .combinedClickable(onClick = { onNew(null) }, onLongClick = { templates = true }),
-                        contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Edit, "New note", tint = Color.White, modifier = Modifier.size(28.dp)) }
+                        contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Edit, "New note", tint = c.onAccent, modifier = Modifier.size(28.dp)) }
                 }
             }
             AnimatedVisibility(selecting, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter)) {
@@ -287,8 +308,8 @@ fun HomeScreen(nav: Nav, scope: Scope, onScope: (Scope) -> Unit, onOpen: (Note) 
                     val allPinned = sel.all { it.pinned }; val allFav = sel.all { it.favourite }
                     BarAction(Icons.Rounded.PushPin, if (allPinned) "Unpin" else "Pin") { sel.forEach { n -> model.upsert(n.copy(pinned = !allPinned)) }; selected = emptySet() }
                     BarAction(if (allFav) Icons.Rounded.StarBorder else Icons.Rounded.Star, if (allFav) "Unstar" else "Favourite") { sel.forEach { n -> model.upsert(n.copy(favourite = !allFav)) }; selected = emptySet() }
-                    BarAction(Icons.AutoMirrored.Rounded.DriveFileMove, "Move") { moveDialog = true }
-                    BarAction(Icons.AutoMirrored.Rounded.Label, "Tags") { tagDialog = true }
+                    BarAction(Icons.AutoMirrored.Rounded.DriveFileMove, "Move") { unlocked(selected) { moveDialog = true } }
+                    BarAction(Icons.AutoMirrored.Rounded.Label, "Tags") { unlocked(selected) { tagDialog = true } }
                     BarAction(Icons.Rounded.Delete, "Delete", danger = true) { confirmDelete = true }
                 }
             }
@@ -297,13 +318,20 @@ fun HomeScreen(nav: Nav, scope: Scope, onScope: (Scope) -> Unit, onOpen: (Note) 
 
     if (templates) TemplatePicker({ templates = false }) { t -> templates = false; onNew(t) }
     if (moveDialog) FolderPicker("Move ${selected.size} note${if (selected.size == 1) "" else "s"} to", null, onDismiss = { moveDialog = false }) { fid ->
-        selected.forEach { id -> model.update(id) { it.copy(folderId = fid) } }
-        moveDialog = false; selected = emptySet()
+        val ids = selected
+        moveDialog = false
+        unlocked(ids) { model.moveNotes(ids, fid); selected = emptySet() }
     }
-    if (tagDialog) TagDialog(initial = notes.filter { it.id in selected }.flatMap { it.tags }.distinct(), onDismiss = { tagDialog = false }) { tags ->
-        selected.forEach { id -> model.update(id) { n -> n.copy(tags = (n.tags + tags).distinct()) } }
-        tagDialog = false; selected = emptySet()
+    if (tagDialog) {
+        val chosen = notes.filter { it.id in selected }
+        val all = chosen.flatMap { it.tags }.distinct()
+        val every = all.filter { t -> chosen.all { t in it.tags } }
+        TagDialog(initial = every, onDismiss = { tagDialog = false }, some = all - every.toSet()) { added, removed ->
+            model.changeTags(selected, added, removed)
+            tagDialog = false; selected = emptySet()
+        }
     }
+    locked?.let { (locks, then) -> UnlockFirst(locks, { locked = null }) { locked = null; then() } }
     if (confirmDelete) Dialog1("Move to recycle bin?", { confirmDelete = false }, "Move", {
         model.moveToBin(selected); selected = emptySet(); confirmDelete = false
     }, danger = true) { Text("${selected.size} note${if (selected.size == 1) "" else "s"} will be kept in the recycle bin for 30 days, then deleted for good.", color = c.muted) }
@@ -358,13 +386,16 @@ private fun BarAction(icon: androidx.compose.ui.graphics.vector.ImageVector, lab
 fun cardTint(n: Note, base: Color, dark: Boolean): Color =
     if (n.colour == 0) base else Color(n.colour).copy(alpha = if (dark) 0.28f else 0.55f).compositeOver(base)
 
+private val ATT_LABELS = uk.jj.enotes.data.AttKind.entries.map { "[${it.label}]" }.toSet()
+
 @Composable
-fun NotePreview(n: Note, lines: Int, sizeSp: Int = 11) {
+fun NotePreview(n: Note, lines: Int, sizeSp: Int = 11, skipLabels: Boolean = false) {
     val c = LocalEN.current
     val doc = n.doc
     val text = buildAnnotatedString {
         val plain = doc.plainWithMarkers()
-        plain.lineSequence().take(lines + 2).forEachIndexed { i, line ->
+        // The picture itself is already on the card, so its "[Photo]" line would only take up room.
+        plain.lineSequence().filterNot { skipLabels && it in ATT_LABELS }.take(lines + 2).forEachIndexed { i, line ->
             if (i > 0) append('\n')
             when {
                 line.startsWith("☑ ") -> withStyle(SpanStyle(color = c.muted, textDecoration = TextDecoration.LineThrough)) { append(line) }
@@ -381,6 +412,7 @@ fun NotePreview(n: Note, lines: Int, sizeSp: Int = 11) {
 @Composable
 private fun GridCard(n: Note, hidden: Boolean, isSel: Boolean, selecting: Boolean, lines: Int, onClick: () -> Unit, onLong: () -> Unit) {
     val c = LocalEN.current
+    val name = n.shownTitle(hidden, LocalModel.current.settings.value.lockedTitles)
     Column(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(20.dp)).combinedClickable(onClick = onClick, onLongClick = onLong),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
@@ -404,7 +436,7 @@ private fun GridCard(n: Note, hidden: Boolean, isSel: Boolean, selecting: Boolea
                     if (!textOnly) Spacer(Modifier.height(6.dp))
                 }
                 if (visual == null || !textOnly) Box(Modifier.weight(if (visual != null) 0.38f else 1f).fillMaxWidth().padding(end = if (n.pinned || n.favourite || n.reminderAt != null) 14.dp else 0.dp)) {
-                    NotePreview(n, if (visual != null) 2 else if (total > 0) lines - 1 else lines)
+                    NotePreview(n, if (visual != null) 2 else if (total > 0) lines - 1 else lines, skipLabels = visual != null)
                 }
                 if (total > 0) ChecklistChip(n.doc.checklistDone, total)
             }
@@ -416,7 +448,7 @@ private fun GridCard(n: Note, hidden: Boolean, isSel: Boolean, selecting: Boolea
             if (selecting) Icon(if (isSel) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, null,
                 tint = if (isSel) c.accent else c.faint, modifier = Modifier.align(Alignment.BottomEnd).size(22.dp))
         }
-        Text(n.displayTitle, style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Text(name, style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp, start = 4.dp, end = 4.dp))
         Text(shortDate(n.modified), style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.padding(top = 2.dp))
     }
@@ -435,6 +467,7 @@ private fun ChecklistChip(done: Int, total: Int) {
 @Composable
 private fun ListCard(n: Note, hidden: Boolean, folder: Folder?, isSel: Boolean, selecting: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
     val c = LocalEN.current
+    val name = n.shownTitle(hidden, LocalModel.current.settings.value.lockedTitles)
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(cardTint(n, c.card, c.dark))
             .border(if (isSel) 2.dp else 1.dp, if (isSel) c.accent else c.cardBorder, RoundedCornerShape(20.dp))
@@ -447,7 +480,7 @@ private fun ListCard(n: Note, hidden: Boolean, folder: Folder?, isSel: Boolean, 
         }
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(n.displayTitle, style = MaterialTheme.typography.titleMedium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, false))
+                Text(name, style = MaterialTheme.typography.titleMedium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, false))
                 if (n.pinned) Icon(Icons.Rounded.PushPin, null, tint = c.accent, modifier = Modifier.padding(start = 6.dp).size(14.dp))
                 if (n.favourite) Icon(Icons.Rounded.Star, null, tint = Color(0xFFF5B400), modifier = Modifier.padding(start = 4.dp).size(14.dp))
             }
@@ -461,7 +494,7 @@ private fun ListCard(n: Note, hidden: Boolean, folder: Folder?, isSel: Boolean, 
                     Icon(Icons.Rounded.Folder, null, tint = Color(folder.colour), modifier = Modifier.size(13.dp))
                     Text(" ${folder.name}", style = MaterialTheme.typography.bodySmall, color = c.muted, maxLines = 1)
                 }
-                n.tags.take(2).forEach { Text("  #$it", style = MaterialTheme.typography.bodySmall, color = c.accent, maxLines = 1) }
+                if (!hidden) n.tags.take(2).forEach { Text("  #$it", style = MaterialTheme.typography.bodySmall, color = c.accent, maxLines = 1) }
             }
         }
     }
@@ -471,12 +504,13 @@ private fun ListCard(n: Note, hidden: Boolean, folder: Folder?, isSel: Boolean, 
 @Composable
 private fun CompactRow(n: Note, hidden: Boolean, isSel: Boolean, selecting: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
     val c = LocalEN.current
+    val name = n.shownTitle(hidden, LocalModel.current.settings.value.lockedTitles)
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (isSel) c.accentSoft else Color.Transparent)
         .combinedClickable(onClick = onClick, onLongClick = onLong).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(10.dp).clip(CircleShape).background(if (n.colour == 0) c.accent else Color(n.colour)))
         Spacer(Modifier.width(12.dp))
         if (hidden) Icon(Icons.Rounded.Lock, null, tint = c.faint, modifier = Modifier.padding(end = 6.dp).size(14.dp))
-        Text(n.displayTitle, style = MaterialTheme.typography.bodyLarge, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(name, style = MaterialTheme.typography.bodyLarge, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         if (n.pinned) Icon(Icons.Rounded.PushPin, null, tint = c.accent, modifier = Modifier.size(14.dp))
         Text(shortDate(n.modified), style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.padding(start = 10.dp))
     }
@@ -557,7 +591,7 @@ private fun DrawerBody(scope: Scope, notes: List<Note>, folders: List<Folder>, o
                 DashedLine()
                 Text("TAGS", style = MaterialTheme.typography.labelMedium, color = c.muted, letterSpacing = 1.sp, modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
                 tags.forEach { t ->
-                    DrawerItem(Icons.AutoMirrored.Rounded.Label, "#$t", live.count { t in it.tags }, (scope as? Scope.WithTag)?.tag == t) { onPick(Scope.WithTag(t)) }
+                    DrawerItem(Icons.AutoMirrored.Rounded.Label, "#$t", live.count { t in it.tags && model.needsExtraUnlock(it) == null }, (scope as? Scope.WithTag)?.tag == t) { onPick(Scope.WithTag(t)) }
                 }
             }
             DashedLine()

@@ -125,8 +125,11 @@ fun CameraScreen(noteId: String, scan: Boolean, nav: Nav) {
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         app.holdLock = false
         if (uri != null) cs.launch {
-            shot = withContext(Dispatchers.IO) { runCatching { ctx.contentResolver.openInputStream(uri)!!.use { it.readBytes() } }.getOrNull()?.let { raw ->
-                val im = ImageTools.importImage(raw, ctx.contentResolver.getType(uri)); ImageTools.decode(im.bytes, 3000) } }
+            shot = withContext(Dispatchers.IO) { runCatching {
+                val raw = ctx.contentResolver.openInputStream(uri)!!.use { uk.jj.enotes.data.Importers.readUpTo(it, uk.jj.enotes.data.Importers.MAX_PICTURE) }
+                ImageTools.decode(ImageTools.importImage(raw, ctx.contentResolver.getType(uri)).bytes, 3000)
+            }.getOrNull() }
+            err = if (shot == null) "That photo could not be opened." else null
         }
     }
     LaunchedEffect(Unit) { if (!allowed) ask.launch(android.Manifest.permission.CAMERA) }
@@ -139,7 +142,8 @@ fun CameraScreen(noteId: String, scan: Boolean, nav: Nav) {
             withContext(Dispatchers.Default) { PdfTools.fromImages(pages.toList(), out) }
             val bytes = out.toByteArray()
             val att = Attachment(kind = AttKind.Pdf.code, name = noteName("Scan") + ".pdf", mime = "application/pdf", size = bytes.size.toLong(), pages = pages.size)
-            model.putBlobBytes(att.id, bytes)
+            // The scan goes into the note at the same moment its file is queued, so a lock can't come between them.
+            model.saveBlobLater(att.id, bytes)
             model.attachToNote(noteId, att)
             pages.clear(); nav.pop()
         }
@@ -156,7 +160,7 @@ fun CameraScreen(noteId: String, scan: Boolean, nav: Nav) {
             cs.launch {
                 val im = withContext(Dispatchers.Default) { ImageTools.encode(current) }
                 val att = Attachment(kind = AttKind.Image.code, name = noteName("Photo") + ".jpg", mime = im.mime, size = im.bytes.size.toLong(), w = im.w, h = im.h)
-                model.putBlobBytes(att.id, im.bytes)
+                model.saveBlobLater(att.id, im.bytes)
                 model.attachToNote(noteId, att)
                 nav.pop()
             }
@@ -231,9 +235,10 @@ private fun PhotoReview(bmp: Bitmap, busy: Boolean, onRetake: () -> Unit, onUse:
 @Composable
 private fun ReviewButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, primary: Boolean, onClick: () -> Unit) {
     val c = LocalEN.current
-    Row(Modifier.clip(RoundedCornerShape(24.dp)).background(if (primary) c.accent else Color.White.copy(alpha = 0.18f)).clickable(onClick = onClick)
+    Row(Modifier.clip(RoundedCornerShape(24.dp)).background(if (primary) c.accentFill else Color.White.copy(alpha = 0.18f)).clickable(onClick = onClick)
         .padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, tint = Color.White); Spacer(Modifier.width(8.dp)); Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge)
+        val ink = if (primary) c.onAccent else Color.White
+        Icon(icon, null, tint = ink); Spacer(Modifier.width(8.dp)); Text(label, color = ink, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -289,8 +294,8 @@ fun ScanReview(src: Bitmap, pageNo: Int, onRetake: () -> Unit, onAccept: (ByteAr
         }
         if (step == 1) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ScanFilter.entries.forEach { f ->
-                Box(Modifier.clip(RoundedCornerShape(14.dp)).background(if (f == filter) c.accent else Color.White.copy(alpha = 0.15f)).clickable { filter = f }.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                    Text(f.label, color = Color.White, style = MaterialTheme.typography.labelLarge)
+                Box(Modifier.clip(RoundedCornerShape(14.dp)).background(if (f == filter) c.accentFill else Color.White.copy(alpha = 0.15f)).clickable { filter = f }.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    Text(f.label, color = if (f == filter) c.onAccent else Color.White, style = MaterialTheme.typography.labelLarge)
                 }
             }
         }

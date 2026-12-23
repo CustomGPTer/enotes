@@ -3,6 +3,9 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.enotes.ui
 
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.foundation.layout.FlowRow
 import android.util.TypedValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -115,6 +118,7 @@ private val HIGHLIGHTS = listOf(0x66FFE14D, 0x6655D68A, 0x6670A7FF, 0x66FF7AB6, 
 private val TEXT_COLOURS = listOf(0xFFE5484D, 0xFFF08A24, 0xFF2BAA5C, 0xFF3D6BFF, 0xFF8E5CF7, 0xFF8A919E).map { it.toInt() }
 private val SIZES = listOf(85 to "Small", 0 to "Normal", 125 to "Large", 160 to "Huge")
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
     val model = LocalModel.current
@@ -129,6 +133,10 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
     val folders by model.folders.collectAsState()
 
     var title by remember { mutableStateOf(start.title) }
+    /** The note as this editor last loaded or saved it. If the stored one differs, something else has changed it. */
+    val known = remember { arrayOf(start) }
+    /** Set while one of the note's own screens (camera, drawing, a photo) is opening on top. */
+    val stepping = remember { booleanArrayOf(false) }
     var dirty by remember { mutableIntStateOf(0) }
     var tick by remember { mutableIntStateOf(0) }
     var menu by remember { mutableStateOf(false) }
@@ -153,6 +161,7 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
     var audio by remember { mutableStateOf<Attachment?>(null) }
     var fileSheet by remember { mutableStateOf<Attachment?>(null) }
     var importing by remember { mutableStateOf<String?>(null) }
+    var problem by remember { mutableStateOf<String?>(null) }
     val loading = remember { mutableSetOf<String>() }
     val look = remember { EditorLook(density, c.accent.toArgb(), c.text.toArgb(), c.muted.toArgb()) }
     look.accent = c.accent.toArgb(); look.text = c.text.toArgb(); look.muted = c.muted.toArgb()
@@ -176,7 +185,32 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
             null
         }
     }
-    fun go(r: Route) { model.cursors[id] = editor.selectionEnd.coerceAtLeast(0); nav.push(r) }
+    /** What is on screen, joined with anything added to the note from elsewhere since it was loaded. */
+    fun current(): Note {
+        val n = model.note(id) ?: note
+        if (dirty == 0) return n
+        val doc = editor.toDoc()
+        return n.copy(title = title.trim(), doc = if (n.doc == known[0].doc) doc else joinDocs(doc, n, known[0]), modified = System.currentTimeMillis())
+    }
+    /** Shows what is stored, when something other than this editor has changed it. */
+    fun reload(n: Note) {
+        val at = editor.selectionEnd
+        title = n.title
+        editor.reload(n.doc, at)
+        known[0] = n; dirty = 0
+    }
+    /** Saves [n] as the note's new state. */
+    fun store(n: Note, leaving: Boolean = false) {
+        val outside = model.note(id)?.doc.let { it != null && it != known[0].doc }
+        model.saveFromEditor(n, leaving)
+        val now = model.note(id) ?: return
+        if (outside) reload(now) else { known[0] = now; dirty = 0 }
+    }
+    fun save() { if (dirty > 0) store(current()) }
+    fun change(f: (Note) -> Note) = store(f(current()))
+    fun go(r: Route) { model.cursors[id] = editor.selectionEnd.coerceAtLeast(0); save(); stepping[0] = true; nav.push(r) }
+    fun close() { save(); nav.pop() }
+    androidx.activity.compose.BackHandler { close() }
     editor.onAttachmentTap = { aid ->
         model.note(id)?.attachments?.firstOrNull { it.id == aid }?.let { a ->
             when (a.type) {
@@ -188,26 +222,30 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
         }
     }
     fun addPlaced(att: Attachment) {
-        model.update(id) { n -> n.copy(attachments = n.attachments + att) }
         editor.insertAttachment(att.id, att.kind)
+        // The attachment and its place in the text are saved together, so neither is ever stored without the other.
+        change { n -> n.copy(attachments = n.attachments + att) }
+        editor.relayoutAttachments(); editor.invalidate()
     }
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
         app.holdLock = false
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         cs.launch {
+            var failed = 0
             uris.forEachIndexed { i, u ->
                 importing = "Encrypting photo ${i + 1} of ${uris.size}…"
                 runCatching {
-                    val raw = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { it.readBytes() } }
+                    val raw = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { uk.jj.enotes.data.Importers.readUpTo(it, uk.jj.enotes.data.Importers.MAX_PICTURE) } }
                     val im = withContext(Dispatchers.Default) { ImageTools.importImage(raw, ctx.contentResolver.getType(u)) }
                     raw.fill(0)
                     val att = Attachment(kind = AttKind.Image.code, name = (displayName(ctx, u) ?: noteName("Photo")).substringBeforeLast('.') + if (im.mime == "image/png") ".png" else if (im.mime == "image/gif") ".gif" else ".jpg",
                         mime = im.mime, size = im.bytes.size.toLong(), w = im.w, h = im.h)
                     model.putBlobBytes(att.id, im.bytes)
                     addPlaced(att)
-                }
+                }.onFailure { failed++ }
             }
             importing = null
+            if (failed > 0) problem = if (uris.size == 1) "That photo could not be added. It may be damaged, or no longer on the phone." else "$failed of ${uris.size} photos could not be added. They may be damaged, or no longer on the phone."
         }
     }
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
@@ -219,7 +257,7 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
                 val mime = ctx.contentResolver.getType(u) ?: "application/octet-stream"
                 val name = displayName(ctx, u) ?: "File"
                 if (mime.startsWith("image/")) {
-                    val raw = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { it.readBytes() } }
+                    val raw = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { uk.jj.enotes.data.Importers.readUpTo(it, uk.jj.enotes.data.Importers.MAX_PICTURE) } }
                     val im = withContext(Dispatchers.Default) { ImageTools.importImage(raw, mime) }
                     val att = Attachment(kind = AttKind.Image.code, name = name, mime = im.mime, size = im.bytes.size.toLong(), w = im.w, h = im.h)
                     model.putBlobBytes(att.id, im.bytes); addPlaced(att)
@@ -235,16 +273,11 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
                     val size = ctx.contentResolver.openInputStream(u)!!.use { model.putBlob(att0.id, it) }
                     addPlaced(att0.copy(size = size))
                 }
-            }.onFailure { importing = "That file could not be added."; delay(2000) }
+            }.onFailure { problem = "That file could not be added." }
             importing = null
         }
     }
 
-    fun current(): Note {
-        val n = model.note(id) ?: note
-        return n.copy(title = title.trim(), doc = editor.toDoc(), modified = if (dirty > 0) System.currentTimeMillis() else n.modified)
-    }
-    fun save() { if (dirty > 0) { model.upsert(current()); dirty = 0 } }
     editor.typeface = fontFor(note.font)
     editor.readOnly = reading
     editor.onLinkTrigger = { pos -> linkFrom = pos }
@@ -259,16 +292,20 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
     }
 
     LaunchedEffect(dirty) { if (dirty > 0) { delay(600); save() } }
+    // Shared text, a finished drawing or anything else added while this note is open shows up straight away.
+    LaunchedEffect(note.doc, note.title) {
+        val n = model.note(id) ?: return@LaunchedEffect
+        if (n.doc != known[0].doc || n.title != known[0].title) { if (dirty > 0) save() else reload(n) }
+    }
     DisposableEffect(Unit) {
-        val remove = model.onBeforeLock {
-            if (dirty > 0) model.note(id)?.let { n -> model.saveFromEditor(n.copy(title = title.trim(), doc = editor.toDoc(), modified = System.currentTimeMillis())) }
-            dirty = 0
-        }
+        val remove = model.onBeforeLock { save() }
+        val removeCommit = model.onCommit { save() }
         onDispose {
-            remove()
-            val n = model.note(id) ?: return@onDispose
-            val final = n.copy(title = title.trim(), doc = editor.toDoc(), modified = if (dirty > 0) System.currentTimeMillis() else n.modified)
-            model.saveFromEditor(final)
+            remove(); removeCommit()
+            if (model.note(id) == null) return@onDispose
+            // Only what was typed is written back. If nothing was, the stored note may already be newer than this.
+            model.saveFromEditor(if (dirty > 0) current() else model.note(id)!!, leaving = !stepping[0])
+            dirty = 0
             model.pruneAttachments(id)
         }
     }
@@ -276,7 +313,7 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
     Column(Modifier.fillMaxSize().background(cardTint(note, c.bg, c.dark)).statusBarsPadding().navigationBarsPadding().imePadding()) {
         // Top bar
         Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { save(); nav.pop() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.text) }
+            IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.text) }
             if (reading) Text(title.ifBlank { note.displayTitle }, style = MaterialTheme.typography.titleLarge, color = c.text, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
             else PrivateField(title, { title = it; dirty++ }, "Title", Modifier.weight(1f).padding(start = 4.dp), private = settings.privateKeyboard, textSizeSp = 20f, bold = true)
             IconButton(onClick = { save(); reading = !reading }) {
@@ -293,16 +330,16 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
                     MenuRow(Icons.Rounded.AttachFile, "PDF or other file") { insertMenu = false; app.holdLock = true; pickFile.launch(arrayOf("*/*")) }
                 }
             }
-            IconButton(onClick = { model.upsert(current().copy(favourite = !note.favourite)); dirty = 0 }) {
+            IconButton(onClick = { change { it.copy(favourite = !note.favourite) } }) {
                 Icon(if (note.favourite) Icons.Rounded.Star else Icons.Rounded.StarBorder, if (note.favourite) "Remove from favourites" else "Add to favourites",
                     tint = if (note.favourite) Color(0xFFF5B400) else c.text)
             }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = c.text) }
                 DropdownMenu(menu, { menu = false }, containerColor = c.card, shape = RoundedCornerShape(18.dp)) {
-                    MenuRow(Icons.Rounded.PushPin, if (note.pinned) "Unpin" else "Pin to top") { model.upsert(current().copy(pinned = !note.pinned)); dirty = 0; menu = false }
+                    MenuRow(Icons.Rounded.PushPin, if (note.pinned) "Unpin" else "Pin to top") { change { it.copy(pinned = !note.pinned) }; menu = false }
                     MenuRow(if (note.locked) Icons.Rounded.LockOpen else Icons.Rounded.Lock, if (note.locked) "Remove its own lock" else "Give it its own lock") {
-                        model.upsert(current().copy(locked = !note.locked)); if (!note.locked) model.markOpened(id); dirty = 0; menu = false
+                        if (!note.locked) model.markOpened(id); change { it.copy(locked = !note.locked) }; menu = false
                     }
                     MenuRow(Icons.AutoMirrored.Rounded.DriveFileMove, "Move to folder") { moveDialog = true; menu = false }
                     MenuRow(Icons.AutoMirrored.Rounded.Label, "Tags") { tagDialog = true; menu = false }
@@ -325,7 +362,10 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
         val backlinks = remember(notes) { model.backlinks(id) }
         if (folder != null || note.tags.isNotEmpty() || note.locked || note.reminderAt != null || backlinks.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            note.reminderAt?.let { MetaChip(Icons.Rounded.Alarm, reminderLabel(it, note.repeat), c.accent) { reminderDialog = true } }
+            note.reminderAt?.let {
+                val shows = uk.jj.enotes.system.AndroidReminders.canNotify(ctx)
+                MetaChip(if (shows) Icons.Rounded.Alarm else Icons.Rounded.NotificationsOff, reminderLabel(it, note.repeat) + if (shows) "" else " · notifications are off", if (shows) c.accent else c.danger) { reminderDialog = true }
+            }
             if (backlinks.isNotEmpty()) MetaChip(Icons.Rounded.Link, "Linked from ${backlinks.size}", c.accent) { backlinksDialog = true }
             if (note.locked) MetaChip(Icons.Rounded.Lock, "Own lock", c.accent) {}
             if (folder != null) MetaChip(Icons.Rounded.Folder, folder.name, Color(folder.colour)) { moveDialog = true }
@@ -335,6 +375,12 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp).clip(RoundedCornerShape(12.dp)).background(c.accentSoft).padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.material3.CircularProgressIndicator(color = c.accent, strokeWidth = 2.dp, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(10.dp))
                 Text(msg, style = MaterialTheme.typography.bodySmall, color = c.text)
+            }
+        }
+        problem?.let { msg ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp).clip(RoundedCornerShape(12.dp)).background(c.danger.copy(alpha = 0.12f)).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(msg, style = MaterialTheme.typography.bodySmall, color = c.text, modifier = Modifier.weight(1f).padding(vertical = 8.dp))
+                IconButton(onClick = { problem = null }) { Icon(Icons.Rounded.Close, "Dismiss", tint = c.muted) }
             }
         }
         // Body
@@ -372,11 +418,11 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
             Tool(Icons.Rounded.FormatStrikethrough, "Strikethrough", editor.isActive("s")) { editor.toggleStyle("s") }
             Box {
                 Tool(Icons.Rounded.BorderColor, "Highlight", editor.isActive("hi")) { pop = "hi" }
-                SwatchMenu(pop == "hi", { pop = null }, HIGHLIGHTS) { editor.setValueStyle("hi", it); pop = null }
+                SwatchMenu(pop == "hi", { pop = null }, HIGHLIGHTS, listOf("Yellow", "Green", "Blue", "Pink", "Orange")) { editor.setValueStyle("hi", it); pop = null }
             }
             Box {
                 Tool(Icons.Rounded.FormatColorText, "Text colour", editor.isActive("fg")) { pop = "fg" }
-                SwatchMenu(pop == "fg", { pop = null }, TEXT_COLOURS) { editor.setValueStyle("fg", it); pop = null }
+                SwatchMenu(pop == "fg", { pop = null }, TEXT_COLOURS, listOf("Red", "Orange", "Green", "Blue", "Violet", "Grey")) { editor.setValueStyle("fg", it); pop = null }
             }
             Box {
                 Tool(Icons.Rounded.FormatSize, "Text size", editor.isActive("sz")) { pop = "sz" }
@@ -392,13 +438,13 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
         }
     }
 
-    if (recording) RecorderSheet(onDismiss = { recording = false }) { att -> recording = false; addPlaced(att) }
+    if (recording) RecorderSheet(id, onDismiss = { recording = false }) { att -> recording = false; addPlaced(att) }
     audio?.let { a ->
         val saveCopy = SaveCopyLauncher(a) {}
         AudioPlayerSheet(a, onDismiss = { audio = null }, onDelete = { editor.removeAttachment(a.id); audio = null }, onSave = { saveCopy() })
     }
     fileSheet?.let { a -> FileSheet(id, a, nav, onDismiss = { fileSheet = null }, onRemove = { editor.removeAttachment(a.id); fileSheet = null }) }
-    if (reminderDialog) ReminderDialog(note, { reminderDialog = false }) { at, rep -> model.upsert(current().copy(reminderAt = at, repeat = if (at == null) 0 else rep)); dirty = 0; reminderDialog = false }
+    if (reminderDialog) ReminderDialog(note, { reminderDialog = false }) { at, rep -> change { it.copy(reminderAt = at, repeat = if (at == null) 0 else rep) }; reminderDialog = false }
     if (exportSheet) ExportSheet(current(), { exportSheet = false })
     linkFrom?.let { from ->
         LinkPicker(id, { linkFrom = null }) { target ->
@@ -409,32 +455,26 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
         }
     }
     if (backlinksDialog) Dialog1("Linked from", { backlinksDialog = false }, dismissText = "Close") {
-        model.backlinks(id).forEach { b -> Text(b.displayTitle, color = c.accent, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { backlinksDialog = false; save(); onOpenNote(b) }.padding(12.dp)) }
+        model.backlinks(id).forEach { b -> Text(b.shownTitle(model.needsExtraUnlock(b) != null, settings.lockedTitles), color = c.accent, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { backlinksDialog = false; save(); onOpenNote(b) }.padding(12.dp)) }
     }
     if (templateSaved) Dialog1("Saved as a template", { templateSaved = false }, dismissText = "OK") {
         Text("Find it under Templates when you start a new note (hold the pencil button). Photos and files are not copied into templates.", color = c.muted)
     }
-    if (moveDialog) FolderPicker("Move to", note.folderId, { moveDialog = false }) { fid -> model.upsert(current().copy(folderId = fid)); dirty = 0; moveDialog = false }
-    if (tagDialog) TagDialog(note.tags, { tagDialog = false }) { tags -> model.upsert(current().copy(tags = tags)); dirty = 0; tagDialog = false }
+    if (moveDialog) FolderPicker("Move to", note.folderId, { moveDialog = false }) { fid -> change { it.copy(folderId = fid) }; moveDialog = false }
+    if (tagDialog) TagDialog(note.tags, { tagDialog = false }) { added, removed -> change { it.copy(tags = (it.tags - removed.toSet() + added).distinct()) }; tagDialog = false }
     if (colourDialog) Dialog1("Note style", { colourDialog = false }, dismissText = "Done") {
         Text("Lettering", color = c.muted, style = MaterialTheme.typography.labelMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             FONT_NAMES.forEachIndexed { i, f ->
                 Box(Modifier.clip(RoundedCornerShape(12.dp)).background(if (note.font == i) c.accentSoft else c.bg)
                     .border(1.dp, if (note.font == i) c.accent else c.cardBorder, RoundedCornerShape(12.dp))
-                    .clickable { model.upsert(current().copy(font = i)); dirty = 0 }.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    .clickable { change { it.copy(font = i) } }.padding(horizontal = 10.dp, vertical = 8.dp)) {
                     Text(f, color = c.text, fontFamily = when (i) { 1 -> androidx.compose.ui.text.font.FontFamily.Serif; 2 -> androidx.compose.ui.text.font.FontFamily.Monospace; 3 -> androidx.compose.ui.text.font.FontFamily.Cursive; else -> androidx.compose.ui.text.font.FontFamily.SansSerif })
                 }
             }
         }
         Text("Colour", color = c.muted, style = MaterialTheme.typography.labelMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            NOTE_COLOURS.forEach { col ->
-                Box(Modifier.size(32.dp).clip(CircleShape).background(if (col == 0) c.card else Color(col))
-                    .border(if (note.colour == col) 3.dp else 1.dp, if (note.colour == col) c.accent else c.cardBorder, CircleShape)
-                    .clickable { model.upsert(current().copy(colour = col)); dirty = 0 })
-            }
-        }
+        Swatches(NOTE_COLOURS, uk.jj.enotes.data.NOTE_COLOUR_NAMES, note.colour) { col -> change { it.copy(colour = col) } }
     }
     if (infoDialog) {
         val doc = editor.toDoc()
@@ -449,7 +489,7 @@ fun EditorScreen(id: String, nav: Nav, onOpenNote: (Note) -> Unit = {}) {
         }
     }
     if (deleteDialog) Dialog1("Move to recycle bin?", { deleteDialog = false }, "Move", {
-        save(); model.moveToBin(listOf(id)); deleteDialog = false; nav.pop()
+        save(); model.moveToBin(listOf(id)); known[0] = model.note(id) ?: known[0]; deleteDialog = false; nav.pop()
     }, danger = true) { Text("You can restore it from the recycle bin for 30 days.", color = c.muted) }
 }
 
@@ -490,14 +530,31 @@ private fun Sep() {
 }
 
 @Composable
-private fun SwatchMenu(open: Boolean, onDismiss: () -> Unit, colours: List<Int>, onPick: (Int) -> Unit) {
+private fun SwatchMenu(open: Boolean, onDismiss: () -> Unit, colours: List<Int>, names: List<String>, onPick: (Int) -> Unit) {
     val c = LocalEN.current
     DropdownMenu(open, onDismiss, containerColor = c.card, shape = RoundedCornerShape(18.dp)) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            colours.forEach { col -> Box(Modifier.size(30.dp).clip(CircleShape).background(Color(col)).border(1.dp, c.cardBorder, CircleShape).clickable { onPick(col) }) }
-            Box(Modifier.size(30.dp).clip(CircleShape).border(1.5.dp, c.muted, CircleShape).clickable { onPick(0) }, contentAlignment = Alignment.Center) {
-                Text("✕", color = c.muted)
-            }
-        }
+        Swatches(colours, names, null, Modifier.padding(horizontal = 8.dp).width(224.dp)) { onPick(it) }
+        DropdownMenuItem(leadingIcon = { Icon(Icons.Rounded.FormatClear, null, tint = c.muted) }, text = { Text("None", color = c.text) }, onClick = { onPick(0) })
     }
+}
+
+/**
+ * What to keep when a note was added to from elsewhere while it was being typed in. [mine] is what is on screen, [stored]
+ * is the note as it now is, [base] is where both started. Text added at the end of the stored note goes at the end of
+ * mine, and any new attachment is kept.
+ */
+fun joinDocs(mine: uk.jj.enotes.data.RichDoc, stored: Note, base: Note): uk.jj.enotes.data.RichDoc {
+    var out = mine
+    val from = base.doc.text.length
+    if (stored.doc.text.length > from && stored.doc.text.startsWith(base.doc.text)) {
+        val gap = if (out.text.isEmpty() || out.text.endsWith("\n") || stored.doc.text[from] == '\n') "" else "\n"
+        val shift = out.text.length + gap.length - from
+        out = uk.jj.enotes.data.RichDoc(out.text + gap + stored.doc.text.substring(from),
+            out.spans + stored.doc.spans.filter { it.s >= from && it.e > it.s }.map { it.copy(s = it.s + shift, e = it.e + shift) })
+    }
+    val had = base.doc.attachmentIds.toSet()
+    stored.doc.attachmentIds.filter { it !in had && it !in out.attachmentIds }.forEach { a ->
+        stored.attachments.firstOrNull { it.id == a }?.let { out = out.withAttachment(out.text.length, it).first }
+    }
+    return out
 }

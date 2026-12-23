@@ -3,6 +3,8 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.enotes.ui
 
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -82,6 +84,8 @@ import uk.jj.enotes.ink.Tool
 
 val INK_COLOURS = listOf(0xFF111318, 0xFF5B6472, 0xFF3D6BFF, 0xFFE5484D, 0xFF2BAA5C, 0xFFF08A24, 0xFF8E5CF7, 0xFFFFD43B, 0xFFE0559B, 0xFFFFFFFF).map { it.toInt() }
 
+val INK_COLOUR_NAMES = listOf("Black", "Grey", "Blue", "Red", "Green", "Orange", "Violet", "Yellow", "Pink", "White")
+
 /** Pen settings shared by every page. */
 @Stable
 class InkTools {
@@ -98,21 +102,65 @@ class InkTools {
 /** One page's ink with undo, used by drawings and PDFs. */
 class InkPages(initial: List<List<Stroke>>) {
     val pages = mutableStateListOf<List<Stroke>>().apply { addAll(initial) }
-    private val undo = ArrayDeque<Pair<Int, List<Stroke>>>()
-    private val redo = ArrayDeque<Pair<Int, List<Stroke>>>()
+    // Each step remembers every page, so adding or deleting a page can be undone just like a line. The pages themselves are
+    // shared, not copied, so this costs next to nothing.
+    private val undo = ArrayDeque<List<List<Stroke>>>()
+    private val redo = ArrayDeque<List<List<Stroke>>>()
     var version by mutableIntStateOf(0)
     val canUndo get() = undo.isNotEmpty()
     val canRedo get() = redo.isNotEmpty()
 
-    fun set(page: Int, strokes: List<Stroke>) {
-        while (pages.size <= page) pages.add(emptyList())
-        undo.addLast(page to pages[page]); if (undo.size > 200) undo.removeFirst()
-        redo.clear()
-        pages[page] = strokes; version++
+    private fun step(change: () -> Unit) {
+        undo.addLast(pages.toList()); if (undo.size > 200) undo.removeFirst()
+        redo.clear(); change(); version++
     }
-    fun undo() { undo.removeLastOrNull()?.let { (p, s) -> redo.addLast(p to pages[p]); pages[p] = s; version++ } }
-    fun redo() { redo.removeLastOrNull()?.let { (p, s) -> undo.addLast(p to pages[p]); pages[p] = s; version++ } }
+    private fun show(p: List<List<Stroke>>) {
+        // Only what differs is touched, so untouched pages are not redrawn.
+        while (pages.size > p.size) pages.removeAt(pages.size - 1)
+        p.forEachIndexed { i, s -> if (i >= pages.size) pages.add(s) else if (pages[i] !== s) pages[i] = s }
+        version++
+    }
+
+    fun set(page: Int, strokes: List<Stroke>) = step {
+        while (pages.size <= page) pages.add(emptyList())
+        pages[page] = strokes
+    }
+    fun addPage() = step { pages.add(emptyList()) }
+    fun removeLastPage() { if (pages.size > 1) step { pages.removeAt(pages.size - 1) } }
+    fun undo() { undo.removeLastOrNull()?.let { redo.addLast(pages.toList()); show(it) } }
+    fun redo() { redo.removeLastOrNull()?.let { undo.addLast(pages.toList()); show(it) } }
     val isEmpty get() = pages.all { it.isEmpty() }
+}
+
+/** The most pixels a page's ink is drawn at. Zoomed in further than this it is stretched, instead of taking hundreds of megabytes. */
+const val MAX_INK_PIXELS = 6_000_000
+
+/** How big to draw a page's ink that covers [w] by [h] on screen. */
+fun inkRaster(w: Int, h: Int, max: Int = MAX_INK_PIXELS): Pair<Int, Int> {
+    val px = w.toLong() * h
+    if (px <= max) return w to h
+    val s = kotlin.math.sqrt(max.toDouble() / px)
+    return (w * s).toInt().coerceAtLeast(1) to (h * s).toInt().coerceAtLeast(1)
+}
+
+/** A page's finished ink as one picture. A new line is drawn onto the picture that is already there; anything else redraws it. */
+private class InkCache {
+    var bmp: Bitmap? = null
+    private var drawn: List<Stroke> = emptyList()
+    private var left: Set<Int> = emptySet()
+
+    fun show(strokes: List<Stroke>, without: Set<Int>, size: IntSize): Bitmap? {
+        if (size.width == 0 || size.height == 0) return null
+        val (w, h) = inkRaster(size.width, size.height)
+        val old = bmp?.takeIf { it.width == w && it.height == h }
+        val added = old != null && without.isEmpty() && left.isEmpty() && strokes.size > drawn.size && drawn.indices.all { drawn[it] === strokes[it] }
+        val b = old ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        if (old != null && !added) b.eraseColor(0)
+        val cv = android.graphics.Canvas(b); val sc = w / PAGE_W
+        strokes.forEachIndexed { i, s -> if (i !in without && (!added || i >= drawn.size)) InkRender.draw(cv, s, sc) }
+        bmp = b; drawn = strokes; left = without
+        return b
+    }
 }
 
 private class Laser(val pts: List<Offset>, val end: Long)
@@ -136,7 +184,11 @@ fun InkPage(
     val live = remember { mutableStateListOf<Float>() }
     var erased by remember { mutableStateOf<List<Stroke>?>(null) }
     val lasso = remember { mutableStateListOf<Offset>() }
-    var selected by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var picked by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    // Which list of lines the lasso picked from. After an undo or a rub-out the numbers would mean different lines, so the choice is dropped.
+    var pickedFrom by remember { mutableStateOf<List<Stroke>?>(null) }
+    val selected = if (pickedFrom === strokes) picked else emptySet()
+    fun pick(s: Set<Int>, from: List<Stroke>) { picked = s; pickedFrom = from }
     var drag by remember { mutableStateOf(Offset.Zero) }
     val lasers = remember { mutableStateListOf<Laser>() }
     val liveLaser = remember { mutableStateListOf<Offset>() }
@@ -144,15 +196,8 @@ fun InkPage(
     val c = LocalEN.current
 
     // Committed ink is drawn once into a picture and reused.
-    val cached: Bitmap? = remember(strokes, size, selected, erased) {
-        if (size.width == 0 || size.height == 0) null else {
-            val bmp = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
-            val cv = android.graphics.Canvas(bmp)
-            val sc = size.width / PAGE_W
-            (erased ?: strokes).forEachIndexed { i, s -> if (i !in selected) InkRender.draw(cv, s, sc) }
-            bmp
-        }
-    }
+    val cache = remember { InkCache() }
+    val cached: Bitmap? = remember(strokes, size, selected, erased) { cache.show(erased ?: strokes, selected, size) }
 
     LaunchedEffect(lasers.size, liveLaser.size) {
         while (lasers.isNotEmpty() || liveLaser.isNotEmpty()) {
@@ -161,7 +206,7 @@ fun InkPage(
             lasers.removeAll { it.end + 900 < now }
         }
     }
-    LaunchedEffect(tools.tool) { if (tools.tool != Tool.Lasso) selected = emptySet() }
+    LaunchedEffect(tools.tool) { if (tools.tool != Tool.Lasso) pick(emptySet(), strokes) }
 
     val sc = if (size.width > 0) size.width / PAGE_W else 1f
     Box(modifier) {
@@ -181,7 +226,7 @@ fun InkPage(
                         val selBounds = if (selected.isNotEmpty()) selected.map { strokes[it].bounds() }.reduce { a, b -> android.graphics.RectF(a).apply { union(b) } } else null
                         val start = u(down.position)
                         val moving = tool == Tool.Lasso && selBounds != null && selBounds.contains(start.x, start.y)
-                        if (tool == Tool.Lasso && !moving) { selected = emptySet(); lasso.clear() }
+                        if (tool == Tool.Lasso && !moving) { pick(emptySet(), strokes); lasso.clear() }
                         live.clear(); liveLaser.clear()
                         var work = strokes
                         fun addPoint(o: Offset, pr: Float) {
@@ -209,9 +254,9 @@ fun InkPage(
                             Tool.Eraser -> { if (work.size != strokes.size) ink.set(index, work); erased = null }
                             Tool.Lasso -> if (moving) {
                                 val d = drag; drag = Offset.Zero
-                                if (d != Offset.Zero) ink.set(index, strokes.mapIndexed { i, s -> if (i in selected) s.moved(d.x, d.y) else s })
+                                if (d != Offset.Zero) { val moved = strokes.mapIndexed { i, s -> if (i in selected) s.moved(d.x, d.y) else s }; ink.set(index, moved); pick(selected, moved) }
                             } else {
-                                selected = InkRender.selectWithLasso(strokes, lasso.map { it.x to it.y }); lasso.clear()
+                                pick(InkRender.selectWithLasso(strokes, lasso.map { it.x to it.y }), strokes); lasso.clear()
                             }
                             Tool.Laser -> { lasers.add(Laser(liveLaser.toList(), System.currentTimeMillis())); liveLaser.clear() }
                             else -> if (live.isNotEmpty()) { ink.set(index, strokes + Stroke.build(tool, tools.c(), tools.w(), live.toList())); live.clear() }
@@ -220,7 +265,7 @@ fun InkPage(
                 },
             onDraw = {
                 background()
-                cached?.let { drawImage(it.asImageBitmap()) }
+                cached?.let { drawImage(it.asImageBitmap(), dstSize = IntSize(this.size.width.toInt(), this.size.height.toInt())) }
                 val s = this.size.width / PAGE_W
                 drawIntoCanvas { cv ->
                     if (selected.isNotEmpty()) {
@@ -263,8 +308,8 @@ fun InkPage(
             },
         )
         if (selected.isNotEmpty()) Row(Modifier.align(Alignment.TopCenter).padding(8.dp).clip(RoundedCornerShape(16.dp)).background(c.card).border(1.dp, c.cardBorder, RoundedCornerShape(16.dp))) {
-            SmallAction(Icons.Rounded.Delete, "Delete", c.danger) { ink.set(index, strokes.filterIndexed { i, _ -> i !in selected }); selected = emptySet() }
-            SmallAction(Icons.Rounded.Done, "Done", c.accent) { selected = emptySet() }
+            SmallAction(Icons.Rounded.Delete, "Delete", c.danger) { ink.set(index, strokes.filterIndexed { i, _ -> i !in selected }) }
+            SmallAction(Icons.Rounded.Done, "Done", c.accent) { pick(emptySet(), strokes) }
         }
     }
 }
@@ -292,7 +337,7 @@ fun InkToolbar(tools: InkTools, onUndo: () -> Unit, onRedo: () -> Unit, canUndo:
     val c = LocalEN.current
     var settings by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(c.card)) {
-        if (settings) ToolSettings(tools)
+        if (settings) Box(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) { ToolSettings(tools) }
         Box(Modifier.fillMaxWidth().padding(horizontal = 0.dp).background(c.cardBorder).size(1.dp))
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             listOf(
@@ -357,14 +402,7 @@ private fun ToolSettings(tools: InkTools) {
 
 @Composable
 private fun Swatches(tools: InkTools) {
-    val c = LocalEN.current
-    Row(Modifier.padding(top = 10.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        INK_COLOURS.forEach { col ->
-            val sel = tools.colour[tools.tool.ordinal] == col
-            Box(Modifier.size(30.dp).clip(CircleShape).background(Color(col)).border(if (sel) 3.dp else 1.dp, if (sel) c.accent else c.cardBorder, CircleShape)
-                .clickable { tools.colour[tools.tool.ordinal] = col })
-        }
-    }
+    Swatches(INK_COLOURS, INK_COLOUR_NAMES, tools.colour[tools.tool.ordinal], Modifier.padding(top = 10.dp)) { tools.colour[tools.tool.ordinal] = it }
 }
 
 @Composable

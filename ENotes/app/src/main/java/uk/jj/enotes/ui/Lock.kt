@@ -98,7 +98,7 @@ fun LockScreen(onRecovery: () -> Unit) {
         val iv = model.vault.bioIv() ?: return
         val cipher = BioKey.decryptCipher(iv)
         if (cipher == null) {
-            model.disableBio(); msg = "Your fingerprints changed, so fingerprint unlock was turned off. Use your password, then turn it on again in Settings."
+            runCatching { model.disableBio() }; msg = "Your fingerprints changed, so fingerprint unlock was turned off. Use your password, then turn it on again in Settings."
             return
         }
         Bio.prompt(activity!!, "Unlock ENotes", "Touch the fingerprint sensor", cipher, onOk = { authed ->

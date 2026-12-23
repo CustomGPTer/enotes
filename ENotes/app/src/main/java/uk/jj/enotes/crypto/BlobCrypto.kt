@@ -53,6 +53,41 @@ object BlobCrypto {
         return total
     }
 
+    /**
+     * The same format as [encrypt], for content that arrives by being written. Call [finish] once everything
+     * has been written: only then is the last piece marked as the last.
+     */
+    class Sealer(private val key: ByteArray, id: String, private val out: OutputStream) : OutputStream() {
+        private val idb = id.toByteArray()
+        private val base = Crypto.random(8)
+        private val buf = ByteArray(CHUNK)
+        private var n = 0
+        private var index = 0
+        var total = 0L
+            private set
+
+        init { out.write(MAGIC); out.write(base) }
+
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            var o = off; var left = len
+            while (left > 0) {
+                if (n == CHUNK) piece(false) // more is coming, so this one is not the last
+                val k = minOf(left, CHUNK - n)
+                System.arraycopy(b, o, buf, n, k)
+                n += k; o += k; left -= k; total += k
+            }
+        }
+
+        private fun piece(last: Boolean) {
+            out.write(cipher(Cipher.ENCRYPT_MODE, key, base, index, idb, last).doFinal(buf, 0, n))
+            n = 0; index++
+        }
+
+        fun finish() { piece(true); buf.fill(0); out.flush() }
+    }
+
     /** Decrypts piece by piece into [out]. Throws [BadKeyException] if anything was changed. */
     fun decrypt(key: ByteArray, id: String, input: InputStream, out: OutputStream) {
         val idb = id.toByteArray()

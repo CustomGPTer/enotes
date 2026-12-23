@@ -23,8 +23,8 @@ android {
         applicationId = "uk.jj.enotes"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.2"
+        versionCode = 5
+        versionName = "1.3"
         buildConfigField("String", "CERT_SHA256", "\"${signing.getProperty("certSha256", "8D:BF:9D:75:A1:68:16:41:D6:DA:5F:9B:91:4D:48:1E:82:7C:BB:EF:C3:CA:46:1B:E9:12:92:B0:6E:41:8C:FB")}\"")
     }
 

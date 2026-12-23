@@ -27,8 +27,10 @@ class ENotesApp : Application() {
         private set
 
     /** True while a file picker or fingerprint prompt is open, so leaving the app briefly does not lock it. */
-    @Volatile var holdLock = false
-    private var backgroundAt = 0L
+    var holdLock: Boolean
+        get() = away.holding
+        set(v) { if (v) away.hold() else away.release() }
+    private lateinit var away: uk.jj.enotes.security.AwayLock
 
     override fun onCreate() {
         super.onCreate()
@@ -47,18 +49,11 @@ class ENotesApp : Application() {
         uk.jj.enotes.system.AndroidReminders.channel(this)
         model.onLocked += { uk.jj.enotes.media.Thumbs.clear(); uk.jj.enotes.media.PlainFiles.clear() }
 
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        away = uk.jj.enotes.security.AwayLock(SystemClock::elapsedRealtime, { settings.value.autoLockSecs * 1000L }, { ms, f -> main.postDelayed(f, ms) }) { model.lock() }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStop(owner: LifecycleOwner) {
-                backgroundAt = SystemClock.elapsedRealtime()
-                if (!holdLock && settings.value.autoLockSecs == 0) model.lock()
-            }
-            override fun onStart(owner: LifecycleOwner) {
-                // Back from a file picker, share sheet or print screen: don't lock, and stop holding.
-                if (holdLock) { holdLock = false; backgroundAt = 0; return }
-                val away = SystemClock.elapsedRealtime() - backgroundAt
-                if (backgroundAt > 0 && !holdLock && away >= settings.value.autoLockSecs * 1000L) model.lock()
-                backgroundAt = 0
-            }
+            override fun onStop(owner: LifecycleOwner) = away.left()
+            override fun onStart(owner: LifecycleOwner) = away.back()
         })
 
         androidx.core.content.ContextCompat.registerReceiver(this, object : BroadcastReceiver() {

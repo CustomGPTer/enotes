@@ -100,11 +100,10 @@ fun SettingsScreen(nav: Nav, onRestore: () -> Unit) {
     var pick by remember { mutableStateOf<String?>(null) }
     var bioErr by remember { mutableStateOf<String?>(null) }
     var gate by remember { mutableStateOf<String?>(null) }
-    var newCode by remember { mutableStateOf<String?>(null) }
+    var newCode by remember { mutableStateOf(false) }
     var confirmWipeOpt by remember { mutableStateOf(false) }
     var confirmShots by remember { mutableStateOf(false) }
     var wipeNow by remember { mutableStateOf(false) }
-    val cs = rememberCoroutineScope()
     val bioAvailable = Bio.available(ctx)
     fun update(f: (uk.jj.enotes.data.Settings) -> uk.jj.enotes.data.Settings) = model.settings.update(f)
 
@@ -119,14 +118,7 @@ fun SettingsScreen(nav: Nav, onRestore: () -> Unit) {
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                 Text("Accent colour", color = c.text, style = MaterialTheme.typography.bodyLarge)
                 Text(ACCENTS.firstOrNull { it.second == s.accent }?.first ?: "Custom", color = c.muted, style = MaterialTheme.typography.bodySmall)
-                Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ACCENTS.forEach { (name, col) ->
-                        Box(Modifier.size(28.dp).clip(CircleShape).background(Color(col)).border(if (col == s.accent) 3.dp else 0.dp, c.text, CircleShape)
-                            .clickable { update { it.copy(accent = col) } }, contentAlignment = Alignment.Center) {
-                            if (col == s.accent) Icon(Icons.Rounded.CheckCircle, name, tint = Color.White, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
+                Swatches(ACCENTS.map { it.second }, ACCENTS.map { it.first }, s.accent, Modifier.padding(top = 8.dp)) { col -> update { it.copy(accent = col) } }
             }
             Divider1()
             Row1("Home screen layout", s.homeView.label, Icons.Rounded.GridView, onClick = { pick = "view" })
@@ -169,6 +161,8 @@ fun SettingsScreen(nav: Nav, onRestore: () -> Unit) {
                 if (!v) confirmShots = true else update { it.copy(blockScreenshots = true) }
             }
             Divider1()
+            SwitchRow("Show titles of locked notes", "Off, a note with its own lock is only called \"Locked note\" until you open it. On, a title you typed is shown. What the note says never is.", s.lockedTitles, Icons.Rounded.Lock) { v -> update { it.copy(lockedTitles = v) } }
+            Divider1()
             SwitchRow("Clear copied text after 30 seconds", null, s.clearClipboard, Icons.Rounded.ContentPaste) { v -> update { it.copy(clearClipboard = v) } }
         }
         Spacer(Modifier.height(12.dp))
@@ -205,8 +199,8 @@ fun SettingsScreen(nav: Nav, onRestore: () -> Unit) {
             Divider1()
             val genuine = remember { Integrity.genuine(ctx) }
             Row1(when (genuine) { true -> "Genuine copy"; false -> "Not the official ENotes"; null -> "Signature not checked" },
-                when (genuine) { true -> "Signed with the ENotes release key"; false -> "This copy was signed by someone else. Only install ENotes from the official page."; null -> "Development build" },
-                if (genuine == false) Icons.Rounded.Warning else Icons.Rounded.Verified, danger = genuine == false)
+                when (genuine) { true -> "Signed with the ENotes release key"; false -> "This copy was signed by someone else. Only install ENotes from the official page."; null -> "ENotes could not check who signed this copy" },
+                when (genuine) { true -> Icons.Rounded.Verified; false -> Icons.Rounded.Warning; null -> Icons.AutoMirrored.Rounded.HelpOutline }, danger = genuine == false)
             Divider1()
             Row1("Check for updates", "Opens the ENotes page on TorusApps.com. ENotes has no internet access, so it can't check by itself.", Icons.Rounded.SystemUpdate, onClick = { openLink(ctx, uk.jj.enotes.TorusLinks.PAGE) })
             Divider1()
@@ -243,19 +237,12 @@ fun SettingsScreen(nav: Nav, onRestore: () -> Unit) {
     }
     if (gate != null) AuthGate(onOk = {
         when (gate) {
-            "code" -> cs.launch { newCode = model.newRecoveryCode() }
+            "code" -> newCode = true
             "wipe" -> wipeNow = true
         }
         gate = null
     }, onCancel = { gate = null })
-    newCode?.let { code ->
-        var saved by remember { mutableStateOf(false) }
-        Dialog1("New recovery code", {}, "Done", { newCode = null }, confirmEnabled = saved, dismissText = "") {
-            Text("Your old code no longer works. Write this one down.", color = c.muted)
-            RecoveryCodeCard(code)
-            TickRow("I have written it down", saved) { saved = it }
-        }
-    }
+    if (newCode) NewCodeDialog { newCode = false }
     if (wipeNow) Dialog1("Delete everything?", { wipeNow = false }, "Delete everything", { wipeNow = false; model.wipeEverything() }, danger = true) {
         Text("Every note, folder, key and setting is wiped from this phone. This cannot be undone. Backup files you saved elsewhere are not touched.", color = c.muted)
     }
@@ -384,7 +371,9 @@ fun ChangePasswordScreen(nav: Nav) {
                 else -> {
                     working = true
                     cs.launch {
-                        if (model.changePassword(cur.toCharArray(), p1.toCharArray(), if (pin) "pin" else "password")) { ok = true; cur = ""; p1 = ""; p2 = "" }
+                        val done = runCatching { model.changePassword(cur.toCharArray(), p1.toCharArray(), if (pin) "pin" else "password") }.getOrNull()
+                        if (done == null) err = "The phone would not save it, so nothing has changed. Check there is free space."
+                        else if (done) { ok = true; cur = ""; p1 = ""; p2 = "" }
                         else err = "Your current ${if (oldPin) "PIN" else "password"} is not right."
                         working = false
                     }
@@ -428,7 +417,7 @@ fun EncryptionScreen(nav: Nav) {
             Check("Lock when face down or shaken", listOfNotNull("face down".takeIf { s.lockFaceDown }, "shaken".takeIf { s.lockShake }).joinToString(" and ").ifEmpty { "Off" }.replaceFirstChar { it.uppercase() }, true)
             Divider1()
             val genuine = remember { Integrity.genuine(ctx) }
-            Check("App signature", when (genuine) { true -> "Genuine ENotes"; false -> "Not genuine"; null -> "Not checked" }, genuine != false)
+            Check("App signature", when (genuine) { true -> "Genuine ENotes"; false -> "Not genuine"; null -> "Could not be checked" }, genuine)
         }
         SectionLabel("The technical detail")
         Group {
@@ -464,10 +453,11 @@ fun EncryptionScreen(nav: Nav) {
 }
 
 @Composable
-private fun Check(title: String, value: String, good: Boolean) {
+private fun Check(title: String, value: String, good: Boolean?) {
     val c = LocalEN.current
     Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(if (good) Icons.Rounded.CheckCircle else Icons.Rounded.Warning, null, tint = if (good) c.ok else Color(0xFFF08A24), modifier = Modifier.size(22.dp))
+        Icon(when (good) { true -> Icons.Rounded.CheckCircle; false -> Icons.Rounded.Warning; null -> Icons.AutoMirrored.Rounded.HelpOutline },
+            when (good) { true -> "Good"; false -> "To look at"; null -> "Not checked" }, tint = when (good) { true -> c.ok; false -> Color(0xFFF08A24); null -> c.muted }, modifier = Modifier.size(22.dp))
         Column(Modifier.padding(start = 14.dp)) {
             Text(title, color = c.text, style = MaterialTheme.typography.bodyLarge)
             Text(value, color = c.muted, style = MaterialTheme.typography.bodySmall)

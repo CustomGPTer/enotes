@@ -116,6 +116,14 @@ class RichEditText(context: Context, val look: EditorLook) : EditText(context) {
 
     fun toDoc(): RichDoc = docOf(editableText)
 
+    /** Shows a newer version of the note, keeping the cursor where it was. Undo still goes back to what was here. */
+    fun reload(doc: RichDoc, cursor: Int) {
+        history.push(snapshot())
+        load(doc, resetHistory = false)
+        setSelection(cursor.coerceIn(0, text.length))
+        history.push(snapshot())
+    }
+
     private fun docOf(t: Spanned): RichDoc {
         val out = mutableListOf<SpanRec>()
         t.getSpans(0, t.length, InlineSpan::class.java).forEach { sp ->

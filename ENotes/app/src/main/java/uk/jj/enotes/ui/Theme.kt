@@ -31,7 +31,30 @@ data class ENColours(
     val accentSoft: Color,
     val danger: Color,
     val ok: Color,
-)
+) {
+    /** The accent and danger colours for filling a button: a touch deeper where that is all white text needs to be easy to read. */
+    val accentFill: Color get() = fillFor(accent)
+    val dangerFill: Color get() = fillFor(danger)
+    /** Text and icons on top of those fills. */
+    val onAccent: Color get() = readableOn(accentFill)
+    val onDanger: Color get() = readableOn(dangerFill)
+}
+
+/** Deepens a colour by up to a quarter if that lets white sit on it. Light colours are left alone and take dark text. */
+fun fillFor(col: Color): Color {
+    for (i in 0..25) { val f = 1f - i / 100f; val c = Color(col.red * f, col.green * f, col.blue * f); if (contrast(Color.White, c) >= 4.5) return c }
+    return col
+}
+
+private fun luminance(c: Color): Double {
+    fun ch(v: Float) = if (v <= 0.03928f) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)
+    return 0.2126 * ch(c.red) + 0.7152 * ch(c.green) + 0.0722 * ch(c.blue)
+}
+
+fun contrast(a: Color, b: Color): Double { val x = luminance(a); val y = luminance(b); return (maxOf(x, y) + 0.05) / (minOf(x, y) + 0.05) }
+
+/** White if it is easy to read on [fill] (4.5 to 1), otherwise black. One of the two always is. */
+fun readableOn(fill: Color): Color = if (contrast(Color.White, fill) >= 4.5) Color.White else Color.Black
 
 val LocalEN = staticCompositionLocalOf { ENColours(false, Color.White, Color.White, Color.LightGray, Color.Black, Color.Gray, Color.LightGray, Color.Blue, Color.Blue, Color.Red, Color.Green) }
 
@@ -71,12 +94,12 @@ private val Type = Typography(
 fun ENotesTheme(mode: ThemeMode, accent: Int, content: @Composable () -> Unit) {
     val c = enColours(mode, isSystemInDarkTheme(), accent)
     val scheme = if (c.dark) darkColorScheme(
-        primary = c.accent, onPrimary = Color.White, background = c.bg, surface = c.bg, onSurface = c.text, onBackground = c.text,
+        primary = c.accent, onPrimary = readableOn(c.accent), background = c.bg, surface = c.bg, onSurface = c.text, onBackground = c.text,
         surfaceVariant = c.card, onSurfaceVariant = c.muted, surfaceContainer = c.card, surfaceContainerHigh = c.card,
         surfaceContainerHighest = c.card, surfaceContainerLow = c.card, outline = c.cardBorder, outlineVariant = c.cardBorder,
         error = c.danger, secondaryContainer = c.accentSoft, onSecondaryContainer = c.text,
     ) else lightColorScheme(
-        primary = c.accent, onPrimary = Color.White, background = c.bg, surface = c.bg, onSurface = c.text, onBackground = c.text,
+        primary = c.accent, onPrimary = readableOn(c.accent), background = c.bg, surface = c.bg, onSurface = c.text, onBackground = c.text,
         surfaceVariant = c.card, onSurfaceVariant = c.muted, surfaceContainer = c.card, surfaceContainerHigh = c.card,
         surfaceContainerHighest = c.card, surfaceContainerLow = c.card, outline = c.cardBorder, outlineVariant = c.cardBorder,
         error = c.danger, secondaryContainer = c.accentSoft, onSecondaryContainer = c.text,

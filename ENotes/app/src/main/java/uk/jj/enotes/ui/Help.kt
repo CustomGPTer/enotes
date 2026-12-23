@@ -37,7 +37,7 @@ private data class HelpSection(val title: String, val items: List<HelpItem>)
 private val HELP = listOf(
     HelpSection("The important things", listOf(
         HelpItem("What happens if I forget my password?", "Use the 24-character recovery code you wrote down at setup (\"Forgot it?\" on the lock screen). You then choose a new password and get a new code. Without the password or the code, nobody can open your notes, including the app's maker. There is no back door."),
-        HelpItem("What if I uninstall ENotes or get a new phone?", "Uninstalling, or clearing ENotes' storage, deletes every note on the phone. Before you do either, make a backup: Settings, Backup, Back up now. On the new phone, install ENotes and choose \"Restore from a backup file\"."),
+        HelpItem("What if I uninstall ENotes or get a new phone?", "Uninstalling, or clearing ENotes' storage, deletes every note on the phone. Before you do either, make a backup: Settings, Backup, Back up now. On the new phone, install ENotes and choose \"Restore from a backup file\". ENotes checks the whole backup before it replaces anything."),
         HelpItem("How often should I back up?", "After any big change and at least once a month. The Security check shows how old your last backup is. A backup is one encrypted file; keep copies somewhere other than the phone."),
         HelpItem("Which password opens a backup?", "The password (or PIN) you had when you made it. If you change your password later, older backups still open with the old one."),
     )),
@@ -48,7 +48,8 @@ private val HELP = listOf(
         HelpItem("How do I see if someone tried to get in?", "Every wrong password, PIN or recovery code is logged with the time, even while ENotes is locked. A card on the home screen tells you about new ones, and the full list is in Settings, then Security, Wrong tries. The list is encrypted, so only you can read it."),
         HelpItem("What is the photo on a wrong try?", "If you turn it on (Settings, then Security), the front camera takes one photo after each wrong try. It is encrypted the moment it is taken and never goes in your gallery. Android shows its camera dot while it happens. It is off until you turn it on."),
         HelpItem("Can ENotes lock itself when I put the phone down?", "Yes. In Settings, then Security, turn on Lock when turned face down, Lock when shaken, or both. ENotes also locks when the screen turns off and after the time you choose away from it."),
-        HelpItem("When does ENotes lock itself?", "When the screen turns off, and when you leave ENotes for longer than the auto-lock time (30 seconds unless you change it). Choosing a file, sharing or printing doesn't count as leaving."),
+        HelpItem("Why does a note just say \"Locked note\"?", "It has its own lock, or is in a folder that has one, and you haven't opened it since unlocking ENotes. Its title, tags and first words stay hidden until you do. To see the titles you typed, turn on Show titles of locked notes in Settings, then Security. Moving a locked note, or changing or deleting a locked folder, asks for your password first."),
+        HelpItem("When does ENotes lock itself?", "When the screen turns off, and when you leave ENotes for longer than the auto-lock time (30 seconds unless you change it). Choosing a file, sharing or printing doesn't count as leaving, for up to 10 minutes. If you are recording when it locks, the recording is stopped and saved in the note."),
     )),
     HelpSection("Writing", listOf(
         HelpItem("Checklists, lists and headings", "Use the bar above the keyboard. Press Enter at the end of a list item for the next one; press Enter on an empty item to stop the list. Tap a checklist box to tick it."),
@@ -57,7 +58,7 @@ private val HELP = listOf(
         HelpItem("Templates", "Hold the pencil button, or tap the small button above it. To make your own, open a note, tap ⋮ and choose Save as template."),
         HelpItem("Reading mode", "The book button hides the keyboard and goes full screen. You can still tick boxes and follow links. Tap the pencil to edit again."),
         HelpItem("Getting back an older version", "Tap ⋮ then Version history. ENotes keeps an earlier version when you come back to a note and change it, up to the last 40."),
-        HelpItem("Deleted a note by mistake?", "It stays in the recycle bin (side menu) for 30 days."),
+        HelpItem("Deleted a note by mistake?", "It stays in the recycle bin (side menu) for 30 days. If you cleared a note by accident, it is still there with its earlier versions: tap ⋮ then Version history."),
     )),
     HelpSection("Photos, scans, drawings and recordings", listOf(
         HelpItem("Where do photos taken in ENotes go?", "Only into the note, encrypted. ENotes uses its own camera, so they never appear in your gallery. Photos you add from the gallery have their location and camera details removed."),

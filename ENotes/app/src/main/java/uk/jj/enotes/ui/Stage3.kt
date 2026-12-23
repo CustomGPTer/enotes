@@ -3,6 +3,7 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.enotes.ui
 
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import android.Manifest
 import android.app.KeyguardManager
 import android.content.Context
@@ -117,6 +118,7 @@ fun LinkPicker(selfId: String, onDismiss: () -> Unit, onPick: (Note) -> Unit) {
     val c = LocalEN.current
     val notes by model.notes.collectAsState()
     var q by remember { mutableStateOf("") }
+    // A locked note is not mentioned at all here, not even to say that a title is already taken.
     val pool = notes.filter { !it.isDeleted && it.id != selfId && model.needsExtraUnlock(it) == null }
         .filter { q.isBlank() || it.displayTitle.contains(q, true) }.sortedByDescending { it.modified }.take(40)
     Dialog1("Link to a note", onDismiss) {
@@ -124,7 +126,7 @@ fun LinkPicker(selfId: String, onDismiss: () -> Unit, onPick: (Note) -> Unit) {
             PrivateField(q, { q = it }, "Find a note", Modifier.fillMaxWidth(), autoFocus = true)
         }
         Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-            if (q.isNotBlank() && notes.none { it.title.equals(q.trim(), true) }) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
+            if (q.isNotBlank() && notes.none { it.title.equals(q.trim(), true) && model.needsExtraUnlock(it) == null }) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
                 val n = Note(title = q.trim()); model.upsert(n); onPick(n)
             }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.NoteAdd, null, tint = c.accent); Text("  New note \"${q.trim()}\"", color = c.accent)
@@ -154,6 +156,12 @@ fun reminderLabel(at: Long, repeat: Int): String {
     return "$day ${timeFmt.format(Date(at))}" + when (repeat) { 1 -> " · daily"; 2 -> " · weekly"; 3 -> " · monthly"; else -> "" }
 }
 
+/** The calendar works in UTC, so it is given midnight UTC of the day it is here. Otherwise a late or early time lands on the day next door. */
+fun pickerDay(at: Long): Long {
+    val here = Calendar.getInstance().apply { timeInMillis = at }
+    return Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply { clear(); set(here.get(Calendar.YEAR), here.get(Calendar.MONTH), here.get(Calendar.DAY_OF_MONTH)) }.timeInMillis
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ReminderDialog(note: Note, onDismiss: () -> Unit, onSet: (Long?, Int) -> Unit) {
@@ -164,15 +172,19 @@ fun ReminderDialog(note: Note, onDismiss: () -> Unit, onSet: (Long?, Int) -> Uni
     var repeat by remember { mutableStateOf(note.repeat) }
     var pickDate by remember { mutableStateOf(false) }
     var pickTime by remember { mutableStateOf(false) }
-    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // Asked for before the reminder is set, so a refusal can be shown instead of leaving a reminder that never appears.
+    var blocked by remember { mutableStateOf(false) }
+    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) onSet(at, repeat) else blocked = true }
     fun at(daysAhead: Int, hour: Int, nextMonday: Boolean = false) = Calendar.getInstance().apply {
         if (nextMonday) { do add(Calendar.DAY_OF_YEAR, 1) while (get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) } else add(Calendar.DAY_OF_YEAR, daysAhead)
         set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
     }.timeInMillis
-    Dialog1("Remind me", onDismiss, "Set", {
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+    Dialog1("Remind me", onDismiss, if (blocked) "Set anyway" else "Set", {
+        if (blocked) onSet(at, repeat)
+        else if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-        onSet(at, repeat)
+        else if (!uk.jj.enotes.system.AndroidReminders.canNotify(ctx)) blocked = true
+        else onSet(at, repeat)
     }, confirmEnabled = at > System.currentTimeMillis() || repeat != 0) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val tonight = at(0, 18)
@@ -188,11 +200,15 @@ fun ReminderDialog(note: Note, onDismiss: () -> Unit, onSet: (Long?, Int) -> Uni
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Never", "Daily", "Weekly", "Monthly").forEachIndexed { i, l -> Chip(l, repeat == i) { repeat = i } }
         }
+        if (blocked || (note.reminderAt != null && !uk.jj.enotes.system.AndroidReminders.canNotify(ctx))) {
+            Note1("Notifications from ENotes are turned off on this phone, so the reminder will not appear.", warn = true)
+            TextButton(onClick = { runCatching { ctx.startActivity(uk.jj.enotes.system.AndroidReminders.notificationSettings(ctx)) }; blocked = false }) { Text("Turn notifications on", color = c.accent) }
+        }
         Note1("The notification only says \"ENotes reminder\". It never shows what the note says.")
         if (note.reminderAt != null) TextButton(onClick = { onSet(null, 0) }) { Text("Remove reminder", color = c.danger) }
     }
     if (pickDate) {
-        val st = rememberDatePickerState(initialSelectedDateMillis = at)
+        val st = rememberDatePickerState(initialSelectedDateMillis = pickerDay(at))
         DatePickerDialog(onDismissRequest = { pickDate = false }, confirmButton = {
             TextButton(onClick = {
                 st.selectedDateMillis?.let { d ->
@@ -228,19 +244,24 @@ fun ExportSheet(note: Note, onDismiss: () -> Unit) {
     var msg by remember { mutableStateOf<String?>(null) }
     var warn by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var protect by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
+    // Written straight into the file the user picks, so nothing big has to be held in memory while they choose.
+    var pending by remember { mutableStateOf<(suspend (java.io.OutputStream) -> Unit)?>(null) }
     val base = note.displayTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(60)
 
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
         app.holdLock = false
         val p = pending; pending = null
         if (uri == null || p == null) return@rememberLauncherForActivityResult
-        val ok = runCatching { ctx.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(p.first) } }.isSuccess
-        msg = if (ok) "Saved." else "Could not save."
+        busy = true
+        cs.launch {
+            val ok = runCatching { withContext(Dispatchers.IO) { ctx.contentResolver.openOutputStream(uri, "wt")!!.use { p(it) } } }.isSuccess
+            if (!ok) runCatching { android.provider.DocumentsContract.deleteDocument(ctx.contentResolver, uri) }
+            msg = if (ok) "Saved." else "Could not save."; busy = false
+        }
     }
-    fun save(bytes: ByteArray, name: String) { pending = bytes to name; app.holdLock = true; saver.launch(name) }
-    fun share(bytes: ByteArray, name: String, mime: String) {
-        val f = java.io.File(PlainFiles.dir, name); f.writeBytes(bytes)
+    fun save(name: String, write: suspend (java.io.OutputStream) -> Unit) { pending = write; app.holdLock = true; saver.launch(name) }
+    fun save(bytes: ByteArray, name: String) = save(name) { it.write(bytes) }
+    fun share(f: java.io.File, mime: String) {
         val uri = FileProvider.getUriForFile(ctx, "uk.jj.enotes.files", f)
         app.holdLock = true
         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Send").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -248,7 +269,7 @@ fun ExportSheet(note: Note, onDismiss: () -> Unit) {
     fun run(block: suspend () -> Unit) { busy = true; cs.launch { runCatching { block() }.onFailure { msg = "That didn't work: ${it.message}" }; busy = false } }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.card) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 24.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(bottom = 24.dp)) {
             Text("Export or share", style = MaterialTheme.typography.titleMedium, color = c.text, modifier = Modifier.padding(horizontal = 12.dp))
             msg?.let { Note1(it) }
             if (busy) Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(color = c.accent, modifier = Modifier.size(20.dp)); Text("  Preparing…", color = c.muted) }
@@ -279,11 +300,11 @@ fun ExportSheet(note: Note, onDismiss: () -> Unit) {
     if (protect) PasswordForFile("Protect this note", "Anyone you send it to needs this password. It is not your ENotes password unless you choose it.",
         confirmTwice = true, onDismiss = { protect = false }) { pw, toShare ->
         protect = false
-        run {
-            val out = java.io.ByteArrayOutputStream()
-            ENoteFile.write(model, note, pw, out)
-            if (toShare) share(out.toByteArray(), "$base.enote", "application/octet-stream") else save(out.toByteArray(), "$base.enote")
-        }
+        if (toShare) run {
+            val f = PlainFiles.shared("$base.enote")
+            withContext(Dispatchers.IO) { f.outputStream().buffered().use { ENoteFile.write(model, note, pw, it) } }
+            share(f, "application/octet-stream")
+        } else save("$base.enote") { ENoteFile.write(model, note, pw, it) }
     }
 }
 
@@ -395,7 +416,7 @@ fun VersionsScreen(noteId: String, nav: Nav) {
 
 // ---------------- Security check ----------------
 
-private data class Check(val title: String, val detail: String, val ok: Boolean, val action: String? = null, val go: (() -> Unit)? = null)
+private data class Check(val title: String, val detail: String, /** null = could not be checked, which is neither good nor bad. */ val ok: Boolean?, val action: String? = null, val go: (() -> Unit)? = null)
 
 @Composable
 fun SecurityScreen(nav: Nav) {
@@ -405,6 +426,7 @@ fun SecurityScreen(nav: Nav) {
     val s by model.settings.flow.collectAsState()
     val notes by model.notes.collectAsState()
     val protection = remember { model.vault.keyProtection() }
+    val damaged by model.damaged.collectAsState()
     val genuine = remember { Integrity.genuine(ctx) }
     val deviceSecure = remember { (ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure }
     val patchAgeDays = remember {
@@ -427,28 +449,31 @@ fun SecurityScreen(nav: Nav) {
             if (!deviceSecure) "Set up" else null) { runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } },
         Check("Phone security updates", "Security patch ${Build.VERSION.SECURITY_PATCH}" + if (patchAgeDays > 120) " — over 4 months old" else "", patchAgeDays <= 120,
             if (patchAgeDays > 120) "Check" else null) { runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } },
-        Check("Genuine ENotes", when (genuine) { true -> "Signed with the ENotes release key"; false -> "This copy was signed by someone else"; null -> "Not checked on this build" }, genuine != false),
+        Check("Genuine ENotes", when (genuine) { true -> "Signed with the ENotes release key"; false -> "This copy was signed by someone else"; null -> "Could not be checked, so it doesn't count either way" }, genuine),
+        *(if (damaged > 0) arrayOf(Check("Damaged files", "$damaged file${if (damaged == 1) "" else "s"} in your notebook could not be opened. Nothing was deleted. Make a new backup of what is here, and look for an older one.", false, "Back up") { nav.push(Route.Backup) }) else emptyArray()),
         Check("No internet access", "ENotes cannot send anything anywhere", true),
     )
-    val good = checks.count { it.ok }
+    val known = checks.count { it.ok != null }
+    val good = checks.count { it.ok == true }
     Page("Security check", { nav.pop() }) {
         Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-            val frac = good.toFloat() / checks.size
+            val frac = good.toFloat() / known
             val ring = if (frac >= 0.9f) c.ok else if (frac >= 0.7f) Color(0xFFF08A24) else c.danger
             Canvas(Modifier.size(150.dp)) {
                 drawArc(c.cardBorder, -90f, 360f, false, style = Stroke(14.dp.toPx(), cap = StrokeCap.Round), topLeft = Offset(7.dp.toPx(), 7.dp.toPx()), size = Size(size.width - 14.dp.toPx(), size.height - 14.dp.toPx()))
                 drawArc(ring, -90f, 360f * frac, false, style = Stroke(14.dp.toPx(), cap = StrokeCap.Round), topLeft = Offset(7.dp.toPx(), 7.dp.toPx()), size = Size(size.width - 14.dp.toPx(), size.height - 14.dp.toPx()))
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("$good/${checks.size}", style = MaterialTheme.typography.headlineSmall, color = c.text)
-                Text(if (good == checks.size) "All good" else "${checks.size - good} to look at", style = MaterialTheme.typography.bodySmall, color = c.muted)
+                Text("$good/$known", style = MaterialTheme.typography.headlineSmall, color = c.text)
+                Text(when { good < known -> "${known - good} to look at"; known < checks.size -> "${checks.size - known} not checked"; else -> "All good" }, style = MaterialTheme.typography.bodySmall, color = c.muted)
             }
         }
         Group {
-            checks.sortedBy { it.ok }.forEachIndexed { i, ch ->
+            checks.sortedBy { when (it.ok) { false -> 0; null -> 1; true -> 2 } }.forEachIndexed { i, ch ->
                 if (i > 0) Divider1()
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (ch.ok) Icons.Rounded.CheckCircle else Icons.Rounded.Warning, null, tint = if (ch.ok) c.ok else Color(0xFFF08A24), modifier = Modifier.size(22.dp))
+                    Icon(when (ch.ok) { true -> Icons.Rounded.CheckCircle; false -> Icons.Rounded.Warning; null -> Icons.AutoMirrored.Rounded.HelpOutline },
+                        when (ch.ok) { true -> "Good"; false -> "To look at"; null -> "Not checked" }, tint = when (ch.ok) { true -> c.ok; false -> Color(0xFFF08A24); null -> c.muted }, modifier = Modifier.size(22.dp))
                     Column(Modifier.weight(1f).padding(start = 14.dp)) {
                         Text(ch.title, color = c.text, style = MaterialTheme.typography.bodyLarge)
                         Text(ch.detail, color = c.muted, style = MaterialTheme.typography.bodySmall)
@@ -483,28 +508,43 @@ fun ImportScreen(nav: Nav) {
     var msg by remember { mutableStateOf<String?>(null) }
     var enoteUri by remember { mutableStateOf<Uri?>(null) }
 
-    fun read(u: Uri) = ctx.contentResolver.openInputStream(u)!!.use { it.readBytes() }
+    fun read(u: Uri) = ctx.contentResolver.openInputStream(u)!!.use { Importers.readUpTo(it, Importers.MAX_TEXT) }
     val keep = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         app.holdLock = false; u ?: return@rememberLauncherForActivityResult
         busy = "Reading Google Keep notes…"
         cs.launch {
             runCatching {
                 val list = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { Importers.fromKeepTakeout(it) } }
-                list.forEach { k ->
-                    var n = k.note
-                    model.upsert(n)
-                    k.images.forEach { (mime, bytes) ->
-                        val im = withContext(Dispatchers.Default) { ImageTools.importImage(bytes, mime) }
-                        val att = Attachment(kind = AttKind.Image.code, name = "Keep photo.jpg", mime = im.mime, size = im.bytes.size.toLong(), w = im.w, h = im.h)
-                        model.putBlobBytes(att.id, im.bytes)
-                        model.cursors[n.id] = model.note(n.id)!!.doc.text.length
-                        model.attachToNote(n.id, att)
+                list.forEach { k -> model.upsert(k.note) }
+                // Then the pictures, one at a time, so a big export never has to fit in memory.
+                var lost = list.sumOf { it.missing }
+                val users = list.flatMap { k -> k.images.map { (mime, path) -> path to (k.note.id to mime) } }.groupBy({ it.first }, { it.second })
+                var done = 0
+                if (users.isNotEmpty()) withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { z -> Importers.keepImages(z, users.keys) { path, bytes ->
+                    busy = "Adding photo ${++done} of ${users.size}…"
+                    users.getValue(path).forEach { (id, mime) ->
+                        val ok = bytes != null && runCatching {
+                            val im = ImageTools.importImage(bytes, mime)
+                            val ext = if (im.mime == "image/png") "png" else if (im.mime == "image/gif") "gif" else "jpg"
+                            val att = Attachment(kind = AttKind.Image.code, name = "Keep photo.$ext", mime = im.mime, size = im.bytes.size.toLong(), w = im.w, h = im.h)
+                            model.putBlobBytes(att.id, im.bytes)
+                            withContext(Dispatchers.Main) {
+                                val n = model.note(id)!!
+                                model.cursors[id] = n.doc.text.length
+                                model.attachToNote(id, att)
+                                model.update(id) { it.copy(modified = n.modified) }
+                            }
+                        }.isSuccess
+                        if (!ok) lost++
                     }
-                    n = model.note(n.id)!!
-                    model.upsert(n.copy(modified = k.note.modified))
-                }
-                list.size
-            }.onSuccess { msg = "Imported $it note${if (it == 1) "" else "s"} from Google Keep." }.onFailure { msg = "That file could not be read as a Google Keep export." }
+                } } }
+                lost += users.size - done
+                list.size to lost
+            }.onSuccess { (n, lost) ->
+                msg = when { n == 0 -> "There were no Google Keep notes in that file."
+                    lost > 0 -> "Imported $n note${if (n == 1) "" else "s"} from Google Keep. $lost picture${if (lost == 1) " was" else "s were"} missing from the export or could not be read."
+                    else -> "Imported $n note${if (n == 1) "" else "s"} from Google Keep." }
+            }.onFailure { msg = "That file could not be read as a Google Keep export." }
             busy = null
         }
     }
@@ -521,7 +561,8 @@ fun ImportScreen(nav: Nav) {
                     model.upsert(n); count++
                 }
             }
-            msg = "Imported $count note${if (count == 1) "" else "s"}."; busy = null
+            val failed = uris.size - count
+            msg = "Imported $count note${if (count == 1) "" else "s"}." + if (failed > 0) " $failed file${if (failed == 1) "" else "s"} could not be read or ${if (failed == 1) "was" else "were"} too big." else ""; busy = null
         }
     }
     val enote = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> app.holdLock = false; enoteUri = u }
@@ -567,40 +608,57 @@ fun ShareInDialog(share: uk.jj.enotes.data.PendingAction.Share, onDone: (Note?) 
     var pickExisting by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     val notes by model.notes.collectAsState()
+    var trouble by remember { mutableStateOf<Pair<String, Note?>?>(null) }
+    var q by remember { mutableStateOf("") }
     fun into(target: Note?) {
         busy = true
         cs.launch {
-            var n = target ?: Note(title = share.subject ?: "").also { model.upsert(it) }
+            // If the note is open, save what has been typed in it first. The open editor then picks up what is added here.
+            model.commitEditors()
+            val id = target?.id ?: Note(title = share.subject ?: "").also { model.newDraft(it) }.id
             share.text?.takeIf { it.isNotBlank() }?.let { t ->
-                val doc = n.doc
-                val text = if (doc.text.isEmpty()) t else doc.text + "\n" + t
-                n = n.copy(doc = doc.copy(text = text)); model.upsert(n)
+                model.update(id) { n -> n.copy(doc = n.doc.copy(text = if (n.doc.text.isEmpty()) t else n.doc.text.trimEnd('\n') + "\n" + t), modified = System.currentTimeMillis()) }
             }
+            val failed = mutableListOf<String>()
             share.uris.forEach { u ->
+                val name = displayName(ctx, u) ?: "File"
                 runCatching {
                     val mime = ctx.contentResolver.getType(u) ?: "application/octet-stream"
-                    val name = displayName(ctx, u) ?: "File"
                     val att = if (mime.startsWith("image/")) {
-                        val im = withContext(Dispatchers.Default) { ImageTools.importImage(withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { it.readBytes() } }, mime) }
+                        val raw = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { Importers.readUpTo(it, Importers.MAX_PICTURE) } }
+                        val im = withContext(Dispatchers.Default) { ImageTools.importImage(raw, mime) }
                         Attachment(kind = AttKind.Image.code, name = name, mime = im.mime, size = im.bytes.size.toLong(), w = im.w, h = im.h).also { model.putBlobBytes(it.id, im.bytes) }
                     } else {
                         val kind = when { mime == "application/pdf" -> AttKind.Pdf; mime.startsWith("audio/") -> AttKind.Audio; else -> AttKind.File }
                         val pages = if (kind == AttKind.Pdf) runCatching { ctx.contentResolver.openFileDescriptor(u, "r")!!.use { android.graphics.pdf.PdfRenderer(it).use { r -> r.pageCount } } }.getOrDefault(0) else 0
                         val a = Attachment(kind = kind.code, name = name, mime = mime, pages = pages)
-                        val size = ctx.contentResolver.openInputStream(u)!!.use { model.putBlob(a.id, it) }
+                        val size = withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(u)!!.use { model.putBlob(a.id, it) } }
                         a.copy(size = size)
                     }
-                    model.cursors[n.id] = model.note(n.id)!!.doc.text.length
-                    model.attachToNote(n.id, att)
-                }
+                    model.commitEditors()
+                    model.cursors[id] = model.note(id)!!.doc.text.length
+                    model.attachToNote(id, att)
+                }.onFailure { failed += name }
             }
             busy = false
-            onDone(model.note(n.id))
+            // A new note that ended up with nothing in it is not kept.
+            val n = model.note(id)
+            val kept = if (target == null && n?.isEmpty == true) { model.saveFromEditor(n); null } else n
+            if (failed.isEmpty()) onDone(kept)
+            else trouble = (if (failed.size == share.uris.size && share.text.isNullOrBlank()) "Nothing was added. " else "The rest was added. ") +
+                "Could not read: ${failed.take(5).joinToString(", ")}${if (failed.size > 5) " and ${failed.size - 5} more" else ""}. Try sharing ${if (failed.size == 1) "it" else "them"} again." to kept
         }
     }
-    if (pickExisting) Dialog1("Add to which note?", { pickExisting = false }) {
-        Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
-            notes.filter { !it.isDeleted && model.needsExtraUnlock(it) == null }.sortedByDescending { it.modified }.take(50).forEach { n ->
+    val t = trouble
+    if (t != null) Dialog1("Some files could not be added", { onDone(t.second) }, dismissText = "OK") { Text(t.first, color = c.muted) }
+    else if (pickExisting) Dialog1("Add to which note?", { pickExisting = false }) {
+        val open = notes.filter { !it.isDeleted && model.needsExtraUnlock(it) == null }
+        val found = if (q.isBlank()) open.sortedByDescending { it.modified } else searchNotes(open, q).map { it.note }
+        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.bg).padding(14.dp)) { PrivateField(q, { q = it }, "Find a note", Modifier.fillMaxWidth()) }
+        if (found.isEmpty()) Note1("No notes match.")
+        androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp)) {
+            items(found.size, key = { found[it].id }) { i ->
+                val n = found[i]
                 Text(n.displayTitle, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { pickExisting = false; into(n) }.padding(12.dp))
             }
         }

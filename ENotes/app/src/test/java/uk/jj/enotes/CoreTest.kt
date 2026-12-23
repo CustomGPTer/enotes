@@ -139,7 +139,7 @@ class CoreTest {
         assertEquals(UnlockResult.Ok, m.unlockWithPassword("583920".toCharArray()))
         m.lock()
         assertTrue(m.unlockWithRecovery(old) is UnlockResult.Wrong)
-        assertEquals(UnlockResult.Ok, m.unlockWithRecovery(fresh))
+        assertEquals(UnlockResult.Ok, m.unlockWithRecovery(fresh!!))
     }
 
     @Test fun growingWaitsAndOptionalWipe() = runBlocking {

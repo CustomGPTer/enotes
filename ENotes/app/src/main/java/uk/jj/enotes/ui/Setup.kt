@@ -3,6 +3,7 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.enotes.ui
 
+import androidx.compose.runtime.collectAsState
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -113,9 +114,9 @@ fun TickRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit) {
             .clickable { onChange(!checked) }.padding(16.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Box(Modifier.size(24.dp).clip(RoundedCornerShape(7.dp)).background(if (checked) c.accent else Color.Transparent)
+        Box(Modifier.size(24.dp).clip(RoundedCornerShape(7.dp)).background(if (checked) c.accentFill else Color.Transparent)
             .border(2.dp, if (checked) c.accent else c.faint, RoundedCornerShape(7.dp)), contentAlignment = Alignment.Center) {
-            if (checked) Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(18.dp))
+            if (checked) Icon(Icons.Rounded.Check, null, tint = c.onAccent, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.width(14.dp))
         Text(text, style = MaterialTheme.typography.bodyMedium, color = c.text)
@@ -136,8 +137,8 @@ fun ChoiceCard(title: String, sub: String, icon: androidx.compose.ui.graphics.ve
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, style = MaterialTheme.typography.titleMedium, color = c.text)
-                if (badge != null) Text(badge, style = MaterialTheme.typography.labelMedium, color = Color.White,
-                    modifier = Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(c.accent).padding(horizontal = 8.dp, vertical = 2.dp))
+                if (badge != null) Text(badge, style = MaterialTheme.typography.labelMedium, color = c.onAccent,
+                    modifier = Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(c.accentFill).padding(horizontal = 8.dp, vertical = 2.dp))
             }
             Text(sub, style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.padding(top = 3.dp))
         }
@@ -164,6 +165,9 @@ fun strength(pw: String): Int {
 private val COMMON_PINS = setOf("123456", "654321", "000000", "111111", "121212", "112233", "123123", "696969", "222222", "999999", "123321", "1234567", "12345678")
 
 fun secretProblem(s: String, pin: Boolean): String? = when {
+    // The PIN box on the lock screen takes digits only, up to 16, so nothing else can ever be saved as a PIN.
+    pin && s.any { !it.isDigit() } -> "A PIN can only have digits."
+    pin && s.length > 16 -> "Use 16 digits or fewer."
     pin && s.length < 6 -> "Use at least 6 digits."
     pin && (s in COMMON_PINS || s.toSet().size == 1) -> "That PIN is too easy to guess."
     pin && s.windowed(2).all { (it[1] - it[0]) == 1 } -> "Avoid number runs like 234567."
@@ -279,9 +283,9 @@ fun SetupFlow(onDone: () -> Unit, onRestore: () -> Unit) {
                         else -> {
                             working = true
                             cs.launch {
-                                code = model.createVault(p1.toCharArray(), if (pin) "pin" else "password")
-                                p1 = ""; p2 = ""
-                                step = 4
+                                runCatching { model.createVault(p1.toCharArray(), if (pin) "pin" else "password") }
+                                    .onSuccess { code = it; model.codeShown(); p1 = ""; p2 = ""; step = 4 }
+                                    .onFailure { err = "The phone could not save your notebook. Check there is free space, then try again."; working = false }
                             }
                         }
                     }
@@ -295,7 +299,7 @@ fun SetupFlow(onDone: () -> Unit, onRestore: () -> Unit) {
                 Spacer(Modifier.height(16.dp))
                 TickRow("I have written my recovery code down", saved) { saved = it }
                 Spacer(Modifier.height(20.dp))
-                PrimaryButton("Continue", { code = ""; step = if (Bio.available(ctx) && activity != null) 5 else 6 }, enabled = saved)
+                PrimaryButton("Continue", { code = ""; model.codeSeen(); step = if (Bio.available(ctx) && activity != null) 5 else 6 }, enabled = saved)
             }
             5 -> Step {
                 var err by remember { mutableStateOf<String?>(null) }
@@ -406,8 +410,8 @@ fun RecoveryFlow(onDone: () -> Unit, onCancel: () -> Unit) {
             var working by remember { mutableStateOf(false) }
             Heading("Choose a new password", "You're in. Set a new password or PIN now. A new recovery code follows, and the old one stops working.")
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.weight(1f)) { ChoiceCard("Password", "Recommended", Icons.Rounded.Password, !pin) { pin = false } }
-                Box(Modifier.weight(1f)) { ChoiceCard("PIN", "6+ digits", Icons.Rounded.Dialpad, pin) { pin = true } }
+                Box(Modifier.weight(1f)) { ChoiceCard("Password", "Recommended", Icons.Rounded.Password, !pin) { if (pin) { p1 = ""; p2 = ""; err = null }; pin = false } }
+                Box(Modifier.weight(1f)) { ChoiceCard("PIN", "6+ digits", Icons.Rounded.Dialpad, pin) { if (!pin) { p1 = ""; p2 = ""; err = null }; pin = true } }
             }
             Spacer(Modifier.height(14.dp))
             SecretField(p1, { p1 = it; err = null }, if (pin) "New PIN" else "New password", pin)
@@ -424,9 +428,12 @@ fun RecoveryFlow(onDone: () -> Unit, onCancel: () -> Unit) {
                     else -> {
                         working = true
                         cs.launch {
-                            model.setPasswordAfterRecovery(p1.toCharArray(), if (pin) "pin" else "password")
-                            newCode = model.newRecoveryCode()
-                            p1 = ""; p2 = ""; step = 2
+                            // If ENotes locks in the middle, this screen goes and the lock screen comes back. Whatever was
+                            // saved by then holds: the old recovery code works until a new one replaces it.
+                            runCatching {
+                                if (model.setPasswordAfterRecovery(p1.toCharArray(), if (pin) "pin" else "password")) model.newRecoveryCode()?.let { newCode = it; p1 = ""; p2 = ""; step = 2 }
+                            }.onFailure { err = "The phone would not save it. Check there is free space, then try again." }
+                            working = false
                         }
                     }
                 }
@@ -439,7 +446,7 @@ fun RecoveryFlow(onDone: () -> Unit, onCancel: () -> Unit) {
             Spacer(Modifier.height(16.dp))
             TickRow("I have written my new recovery code down", saved) { saved = it }
             Spacer(Modifier.height(20.dp))
-            PrimaryButton("Open ENotes", { newCode = ""; onDone() }, enabled = saved)
+            PrimaryButton("Open ENotes", { newCode = ""; model.codeSeen(); onDone() }, enabled = saved)
         }
     }
 }
@@ -457,14 +464,22 @@ fun RestoreFlow(onDone: () -> Unit, onCancel: () -> Unit) {
     var pw by remember { mutableStateOf("") }
     var err by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
-    var code by remember { mutableStateOf("") }
+    val stage by model.restoreStage.collectAsState()
+    // Kept by the model, so it is still here if this screen was rebuilt while the restore finished.
+    val code = model.restoredCode.collectAsState().value ?: ""
+    var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var damaged by remember { mutableStateOf<Int?>(null) }
     var confirmReplace by remember { mutableStateOf(false) }
     val hasVault = model.vault.exists()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         app.holdLock = false
         if (u != null) { uri = u; name = displayName(ctx, u) ?: "Backup file"; err = null }
     }
-    androidx.activity.compose.BackHandler(enabled = code.isEmpty()) { onCancel() }
+    // Leaving stops a restore that is still being checked, and changes nothing. Once the notebooks are being swapped it has
+    // to finish, so there is nothing to go back to until the new code has been shown.
+    fun leave() { if (stage == uk.jj.enotes.data.RestoreStage.Committing || code.isNotEmpty()) return; job?.cancel(); onCancel() }
+    androidx.activity.compose.BackHandler { leave() }
+    fun start(skipDamaged: Boolean) { job = go(cs, ctx, model, uri!!, pw, skipDamaged, { working = it }, { err = it }, { damaged = it }, { pw = "" }) }
 
     if (code.isNotEmpty()) {
         Step {
@@ -474,7 +489,7 @@ fun RestoreFlow(onDone: () -> Unit, onCancel: () -> Unit) {
             Spacer(Modifier.height(16.dp))
             TickRow("I have written my recovery code down", saved) { saved = it }
             Spacer(Modifier.height(20.dp))
-            PrimaryButton("Open ENotes", { code = ""; onDone() }, enabled = saved)
+            PrimaryButton("Open ENotes", { model.codeSeen(); onDone() }, enabled = saved)
         }
         return
     }
@@ -489,26 +504,36 @@ fun RestoreFlow(onDone: () -> Unit, onCancel: () -> Unit) {
         err?.let { Note1(it, warn = true) }
         Spacer(Modifier.height(20.dp))
         if (working) Row(verticalAlignment = Alignment.CenterVertically) {
-            CircularProgressIndicator(color = c.accent, modifier = Modifier.size(24.dp)); Spacer(Modifier.width(12.dp)); Text("Restoring…", color = c.muted)
+            CircularProgressIndicator(color = c.accent, modifier = Modifier.size(24.dp)); Spacer(Modifier.width(12.dp)); Text(if (stage == uk.jj.enotes.data.RestoreStage.Committing) "Almost there. Please wait…" else "Checking the backup…", color = c.muted)
         } else PrimaryButton("Restore", {
-            if (hasVault) confirmReplace = true else go(cs, ctx, model, uri!!, pw, { working = it }, { err = it }, { code = it; pw = "" })
+            if (hasVault) confirmReplace = true else start(false)
         }, enabled = uri != null && pw.isNotEmpty())
-        TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel", color = c.muted) }
+        TextButton(onClick = { leave() }, enabled = stage != uk.jj.enotes.data.RestoreStage.Committing, modifier = Modifier.fillMaxWidth()) { Text("Cancel", color = c.muted) }
+    }
+    damaged?.let { n ->
+        Dialog1("Part of this backup is damaged", { damaged = null }, "Restore the rest", { damaged = null; start(true) }, danger = true) {
+            Text("$n item${if (n == 1) "" else "s"} in it can't be opened. Nothing on this phone has been changed.", color = c.muted)
+            Text("If you have another backup, try that first. Otherwise you can restore everything else and leave the damaged part${if (n == 1) "" else "s"} out.", color = c.muted)
+        }
     }
     if (confirmReplace) Dialog1("Replace all notes?", { confirmReplace = false }, "Replace", {
         confirmReplace = false
-        go(cs, ctx, model, uri!!, pw, { working = it }, { err = it }, { code = it; pw = "" })
+        start(false)
     }, danger = true) { Text("Every note on this phone will be replaced by the backup. Make a backup of these first if you might need them.", color = c.muted) }
 }
 
-private fun go(cs: kotlinx.coroutines.CoroutineScope, ctx: android.content.Context, model: uk.jj.enotes.data.AppModel, uri: Uri, pw: String,
-               working: (Boolean) -> Unit, err: (String) -> Unit, done: (String) -> Unit) {
+private fun go(cs: kotlinx.coroutines.CoroutineScope, ctx: android.content.Context, model: uk.jj.enotes.data.AppModel, uri: Uri, pw: String, skipDamaged: Boolean,
+               working: (Boolean) -> Unit, err: (String) -> Unit, damaged: (Int) -> Unit, done: () -> Unit): kotlinx.coroutines.Job {
     working(true)
-    cs.launch {
+    return cs.launch {
         try {
             val stream = ctx.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Could not open that file")
-            val code = stream.use { model.restore(it, pw.toCharArray()) }
-            done(code)
+            stream.use { model.restore(it, pw.toCharArray(), skipDamaged) }
+            done()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: uk.jj.enotes.data.DamagedBackup) {
+            damaged(e.count)
         } catch (e: uk.jj.enotes.crypto.BadKeyException) {
             err("Wrong password for this backup.")
         } catch (e: IllegalArgumentException) {

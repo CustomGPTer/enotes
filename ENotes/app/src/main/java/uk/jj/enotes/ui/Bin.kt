@@ -64,7 +64,7 @@ fun BinScreen(nav: Nav) {
             Row(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(20.dp)).background(c.card).border(1.dp, c.cardBorder, RoundedCornerShape(20.dp))
                 .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(n.displayTitle, style = MaterialTheme.typography.titleMedium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(n.shownTitle(hidden, model.settings.value.lockedTitles), style = MaterialTheme.typography.titleMedium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (hidden) Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Rounded.Lock, null, tint = c.faint, modifier = Modifier.size(13.dp)); Text(" Locked", color = c.faint, style = MaterialTheme.typography.bodySmall) }
                     else Text(n.doc.plainWithMarkers().replace('\n', ' ').take(90), style = MaterialTheme.typography.bodySmall, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("$days day${if (days == 1L) "" else "s"} left", style = MaterialTheme.typography.labelMedium, color = if (days <= 3) c.danger else c.accent, modifier = Modifier.padding(top = 4.dp))
@@ -77,7 +77,7 @@ fun BinScreen(nav: Nav) {
     }
     forever?.let { n ->
         Dialog1("Delete for good?", { forever = null }, "Delete", { model.removeForever(n.id); forever = null }, danger = true) {
-            Text("\"${n.displayTitle}\" will be wiped and cannot be brought back.", color = c.muted)
+            Text("\"${n.shownTitle(model.needsExtraUnlock(n) != null, model.settings.value.lockedTitles)}\" will be wiped and cannot be brought back.", color = c.muted)
         }
     }
     if (emptyAll) Dialog1("Empty the recycle bin?", { emptyAll = false }, "Empty", { model.emptyBin(); emptyAll = false }, danger = true) {

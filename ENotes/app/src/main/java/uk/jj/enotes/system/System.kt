@@ -41,11 +41,13 @@ class AndroidReminders(private val ctx: Context) : ReminderScheduler {
         Intent(ctx, ReminderReceiver::class.java).putExtra(EXTRA_ID, id), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
     override fun schedule(noteId: String, at: Long, repeat: Int) {
-        prefs.edit().putString(noteId, "$at|$repeat").apply()
-        if (at <= System.currentTimeMillis()) return
+        // Never in the past: a reminder with no alarm would look set but never go off.
+        val next = if (at <= System.currentTimeMillis()) AppModel.nextRepeat(at, repeat) else at
+        if (next == null) { cancel(noteId); return }
+        prefs.edit().putString(noteId, "$next|$repeat|$LIVE").apply()
         val exact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
-        if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi(noteId))
-        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi(noteId))
+        if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi(noteId))
+        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pi(noteId))
     }
 
     override fun cancel(noteId: String) {
@@ -53,25 +55,39 @@ class AndroidReminders(private val ctx: Context) : ReminderScheduler {
         am.cancel(pi(noteId))
     }
 
+    override fun cancelAll() {
+        prefs.all.keys.forEach { am.cancel(pi(it)); runCatching { NotificationManagerCompat.from(ctx).cancel(it.hashCode()) } }
+        prefs.edit().clear().apply()
+    }
+
+    /** After a restart. Anything that should have gone off while the phone was off is shown now. */
     fun rescheduleAll() = prefs.all.forEach { (id, v) ->
         val parts = (v as? String)?.split('|') ?: return@forEach
         val at = parts[0].toLongOrNull() ?: return@forEach
         val repeat = parts.getOrNull(1)?.toIntOrNull() ?: 0
-        val next = if (at <= System.currentTimeMillis()) AppModel.nextRepeat(at, repeat) else at
-        if (next != null) schedule(id, next, repeat) else if (at < System.currentTimeMillis() - 86_400_000L) prefs.edit().remove(id).apply()
+        // Entries from 1.2 have no mark, and may already have been shown.
+        if (at <= System.currentTimeMillis() && parts.getOrNull(2) == LIVE) notify(ctx, id)
+        schedule(id, at, repeat)
     }
 
     /** Called when an alarm goes off. */
     fun fired(id: String) {
-        val v = prefs.getString(id, null) ?: return
-        val at = v.substringBefore('|').toLongOrNull() ?: return
-        val repeat = v.substringAfter('|').toIntOrNull() ?: 0
-        val next = AppModel.nextRepeat(at, repeat)
-        if (next != null) schedule(id, next, repeat)
+        val parts = prefs.getString(id, null)?.split('|') ?: return
+        val at = parts[0].toLongOrNull() ?: return
+        schedule(id, at, parts.getOrNull(1)?.toIntOrNull() ?: 0)
         notify(ctx, id)
     }
 
     companion object {
+        private const val LIVE = "live"
+
+        /** False if the phone will not show ENotes' reminders, whatever is set on a note. */
+        fun canNotify(ctx: Context): Boolean = NotificationManagerCompat.from(ctx).areNotificationsEnabled() &&
+            ctx.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+
+        fun notificationSettings(ctx: Context): Intent = Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
         const val CHANNEL = "reminders"
 
         fun channel(ctx: Context) {

@@ -45,6 +45,12 @@ data class Settings(
     val lockShake: Boolean = false,
     /** How many wrong tries the user has already been shown, so new ones can be pointed out. */
     val seenTries: Int = 0,
+    /** When each of those tries happened, so new ones are still noticed once the log is full. */
+    val seenTryTimes: Set<Long> = emptySet(),
+    /** A new recovery code was made but never confirmed as written down. */
+    val codeUnseen: Boolean = false,
+    /** Show the titles you typed on notes that are still locked. */
+    val lockedTitles: Boolean = false,
 )
 
 class SettingsStore(private val p: SharedPreferences) {
@@ -71,6 +77,9 @@ class SettingsStore(private val p: SharedPreferences) {
         lockFaceDown = p.getBoolean("lockFaceDown", false),
         lockShake = p.getBoolean("lockShake", false),
         seenTries = p.getInt("seenTries", 0),
+        seenTryTimes = p.getString("seenTryTimes", null)?.split(',')?.mapNotNull { it.toLongOrNull() }?.toSet() ?: emptySet(),
+        codeUnseen = p.getBoolean("codeUnseen", false),
+        lockedTitles = p.getBoolean("lockedTitles", false),
     )
 
     fun update(f: (Settings) -> Settings) {
@@ -82,6 +91,7 @@ class SettingsStore(private val p: SharedPreferences) {
             .putBoolean("clip", s.clearClipboard).putBoolean("recent", s.recentSearches).putBoolean("bio", s.bioEnabled)
             .putInt("previewLines", s.previewLines).putLong("lastBackup", s.lastBackup)
             .putBoolean("tryPhoto", s.tryPhoto).putBoolean("lockFaceDown", s.lockFaceDown).putBoolean("lockShake", s.lockShake).putInt("seenTries", s.seenTries)
+            .putString("seenTryTimes", s.seenTryTimes.joinToString(",")).putBoolean("codeUnseen", s.codeUnseen).putBoolean("lockedTitles", s.lockedTitles)
             .apply()
         _flow.value = s
     }

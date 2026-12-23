@@ -42,7 +42,7 @@ data class Attachment(
 data class RichDoc(val text: String = "", val spans: List<SpanRec> = emptyList()) {
     /** Plain text with list markers, for previews, search snippets and plain export. */
     fun plainWithMarkers(): String {
-        if (spans.none { it.k in PARA_KINDS }) return text
+        if (ATT_CHAR !in text && spans.none { it.k in PARA_KINDS }) return text
         val lines = text.split('\n')
         var pos = 0
         val out = StringBuilder()
@@ -151,6 +151,12 @@ data class Note(
             doc.text.lineSequence().map { it.replace(ATT_CHAR.toString(), "").trim() }.firstOrNull { it.isNotEmpty() }?.take(60)
                 ?: attachments.firstOrNull()?.let { AttKind.of(it.kind).label } ?: "Untitled"
         }
+    /** What to call the note on a list. A note that is still locked never gives away what it says. */
+    fun shownTitle(hidden: Boolean, showTyped: Boolean = false): String = when {
+        !hidden -> displayTitle
+        showTyped && title.isNotBlank() -> title
+        else -> "Locked note"
+    }
     val isEmpty: Boolean get() = title.isBlank() && doc.text.isBlank() && attachments.isEmpty()
     /** Attachments still placed in the text, in order. */
     val placedAttachments: List<Attachment> get() = doc.attachmentIds.mapNotNull { id -> attachments.firstOrNull { it.id == id } }
@@ -213,6 +219,10 @@ sealed interface Scope {
 val NOTE_COLOURS = listOf(0x00000000, 0xFFFFE08A, 0xFFFFB4A2, 0xFFB8E0D2, 0xFFA8C8FF, 0xFFD7BCF5, 0xFFF5C2DD, 0xFFCFD8DC)
     .map { it.toInt() }
 
+val NOTE_COLOUR_NAMES = listOf("Default", "Yellow", "Coral", "Mint", "Blue", "Lilac", "Pink", "Grey")
+
 /** Folder colours. */
 val FOLDER_COLOURS = listOf(0xFF3D6BFF, 0xFF0FA3B1, 0xFF2BAA5C, 0xFF8E5CF7, 0xFFE0559B, 0xFFF08A24, 0xFFE5484D, 0xFF6B7280)
     .map { it.toInt() }
+
+val FOLDER_COLOUR_NAMES = listOf("Blue", "Teal", "Green", "Violet", "Pink", "Orange", "Red", "Grey")

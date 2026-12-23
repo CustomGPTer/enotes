@@ -97,17 +97,20 @@ private fun PickRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tint:
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TagDialog(initial: List<String>, onDismiss: () -> Unit, onSave: (List<String>) -> Unit) {
+fun TagDialog(initial: List<String>, onDismiss: () -> Unit, some: List<String> = emptyList(), onSave: (added: List<String>, removed: List<String>) -> Unit) {
     val model = LocalModel.current
+    // Tags that only some of the chosen notes have. Left alone unless the user adds or removes them.
+    var partial by remember { mutableStateOf(some) }
     val c = LocalEN.current
     var tags by remember { mutableStateOf(initial) }
     var input by remember { mutableStateOf("") }
     fun add() {
         val t = input.trim().removePrefix("#").replace(" ", "-").take(40)
         if (t.isNotEmpty() && t !in tags) tags = tags + t
+        partial = partial - t
         input = ""
     }
-    Dialog1("Tags", onDismiss, "Save", { add(); onSave(tags) }) {
+    Dialog1("Tags", onDismiss, "Save", { add(); onSave(tags - initial.toSet(), (initial + some) - tags.toSet() - partial.toSet()) }) {
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.bg).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("#", color = c.accent)
             PrivateField(input, { input = it }, "Add a tag", Modifier.weight(1f).padding(start = 4.dp), onDone = ::add)
@@ -116,7 +119,13 @@ fun TagDialog(initial: List<String>, onDismiss: () -> Unit, onSave: (List<String
         if (tags.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             tags.forEach { t -> Chip("#$t", true, onClose = { tags = tags - t }) {} }
         }
-        val others = model.allTags.filter { it !in tags }
+        if (partial.isNotEmpty()) {
+            Text("On some of these notes. Tap to add to all.", style = MaterialTheme.typography.labelMedium, color = c.muted)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                partial.forEach { t -> Chip("#$t", false, onClose = { partial = partial - t }) { partial = partial - t; tags = tags + t } }
+            }
+        }
+        val others = model.allTags.filter { it !in tags && it !in partial }
         if (others.isNotEmpty()) {
             Text("Used before", style = MaterialTheme.typography.labelMedium, color = c.muted)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -146,7 +155,9 @@ fun FoldersScreen(nav: Nav) {
     var newParent by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Folder?>(null) }
-    var lockGate by remember { mutableStateOf<Folder?>(null) }
+    // Anything that would take a lock off is asked for first, and the model refuses it otherwise.
+    var locked by remember { mutableStateOf<Pair<List<String>, () -> Unit>?>(null) }
+    fun unlocked(f: Folder, then: () -> Unit) { val l = model.folderLocks(f.id); if (l.isEmpty()) then() else locked = l to then }
 
     Page("Folders", { nav.pop() }, actions = {
         IconButton(onClick = { newParent = null; creating = true }) { Icon(Icons.Rounded.CreateNewFolder, "New folder", tint = c.accent) }
@@ -163,7 +174,7 @@ fun FoldersScreen(nav: Nav) {
                         Text(f.name, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("$count note${if (count == 1) "" else "s"}${if (f.locked) " · own lock" else ""}", style = MaterialTheme.typography.bodySmall, color = c.muted)
                     }
-                    IconButton(onClick = { if (f.locked) lockGate = f else model.editFolder(f.copy(locked = true)) }) {
+                    IconButton(onClick = { if (f.locked) unlocked(f) { model.editFolder(f.copy(locked = false)) } else { model.markOpened(f.id); model.editFolder(f.copy(locked = true)) } }) {
                         Icon(if (f.locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen, if (f.locked) "Remove lock" else "Add lock", tint = if (f.locked) c.accent else c.muted)
                     }
                     IconButton(onClick = { newParent = f.id; creating = true }) { Icon(Icons.Rounded.CreateNewFolder, "Add subfolder", tint = c.muted) }
@@ -181,15 +192,17 @@ fun FoldersScreen(nav: Nav) {
     }
     edit?.let { f ->
         FolderEditDialog(f, f.parentId, onDismiss = { edit = null }) { name, colour, parent ->
-            model.editFolder(f.copy(name = name, colour = colour, parentId = parent)); edit = null
+            edit = null
+            val changed = f.copy(name = name, colour = colour, parentId = parent)
+            if (parent == f.parentId) model.editFolder(changed) else unlocked(f) { model.editFolder(changed) }
         }
     }
     deleting?.let { f ->
-        Dialog1("Delete \"${f.name}\"?", { deleting = null }, "Delete", { model.deleteFolder(f.id); deleting = null }, danger = true) {
+        Dialog1("Delete \"${f.name}\"?", { deleting = null }, "Delete", { deleting = null; unlocked(f) { model.deleteFolder(f.id) } }, danger = true) {
             Text("The folder goes, but no notes are deleted. Its notes and subfolders move up one level.", color = c.muted)
         }
     }
-    lockGate?.let { f -> AuthGate(onOk = { model.editFolder(f.copy(locked = false)); lockGate = null }, onCancel = { lockGate = null }) }
+    locked?.let { (locks, then) -> UnlockFirst(locks, { locked = null }) { locked = null; then() } }
 }
 
 @Composable
@@ -205,11 +218,7 @@ fun FolderEditDialog(f: Folder?, parent: String?, onDismiss: () -> Unit, onSave:
         Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.bg).padding(14.dp)) {
             PrivateField(name, { name = it }, "Folder name", Modifier.fillMaxWidth(), autoFocus = f == null)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FOLDER_COLOURS.forEach { col ->
-                Box(Modifier.size(28.dp).clip(CircleShape).background(Color(col)).border(if (col == colour) 3.dp else 0.dp, c.text, CircleShape).clickable { colour = col })
-            }
-        }
+        Swatches(FOLDER_COLOURS, uk.jj.enotes.data.FOLDER_COLOUR_NAMES, colour) { colour = it }
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { pickParent = true }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Inside: ", color = c.muted)
             Text(folders.firstOrNull { it.id == par }?.name ?: "Top level", color = c.accent)

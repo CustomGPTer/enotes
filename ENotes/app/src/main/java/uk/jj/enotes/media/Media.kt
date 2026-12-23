@@ -32,30 +32,55 @@ import java.io.OutputStream
  */
 object PlainFiles {
     lateinit var dir: File
-    fun init(ctx: Context) { dir = File(ctx.cacheDir, "plain").apply { mkdirs() }; clear() }
+    fun init(ctx: Context) { dir = File(ctx.cacheDir, "plain").apply { mkdirs() }; clear(all = true) }
 
-    fun clear() {
+    /** Wipes everything here except files still waiting to be encrypted (see [keep]). */
+    fun clear(all: Boolean = false) {
         if (!::dir.isInitialized) return
-        dir.listFiles()?.forEach { f -> runCatching { f.writeBytes(ByteArray(minOf(f.length(), 1L shl 20).toInt())) }; f.delete() }
+        dir.listFiles()?.forEach { f -> if (all || !f.name.startsWith(KEEP)) wipe(f) }
+    }
+
+    fun wipe(f: File) {
+        if (f.isDirectory) {
+            // Copies handed to another app may still be open there, so they are removed without being scribbled over first.
+            f.deleteRecursively(); return
+        }
+        runCatching { f.writeBytes(ByteArray(minOf(f.length(), 1L shl 20).toInt())) }; f.delete()
     }
 
     fun temp(ext: String): File = File(dir, "t" + System.nanoTime() + "." + ext)
+
+    private const val KEEP = "keep-"
+    /** Renames a finished recording so that locking ENotes does not wipe it before it has been encrypted. */
+    fun keep(f: File): File = File(dir, KEEP + f.name).let { if (f.renameTo(it)) it else f }
+
+    /** A place for a copy to share, in a folder of its own, so two files with the same name never get mixed up. */
+    fun shared(name: String): File = File(File(dir, "s" + System.nanoTime()).apply { mkdirs() }, name)
 
     /** A read-only file handle over bytes that never touches storage on Android 11+. */
     fun fdFor(bytes: ByteArray): ParcelFileDescriptor {
         if (Build.VERSION.SDK_INT >= 30) {
             runCatching {
                 val fd = Os.memfd_create("enotes", 0)
-                FileOutputStream(fd).use { it.write(bytes) }
-                Os.lseek(fd, 0, android.system.OsConstants.SEEK_SET)
-                return ParcelFileDescriptor.dup(fd).also { Os.close(fd) }
+                try {
+                    var off = 0
+                    while (off < bytes.size) off += Os.write(fd, bytes, off, bytes.size - off)
+                    Os.lseek(fd, 0, android.system.OsConstants.SEEK_SET)
+                    return ParcelFileDescriptor.dup(fd)
+                } finally { runCatching { Os.close(fd) } }
             }
         }
+        return fdFromFile(bytes)
+    }
+
+    /** For Android 10, and for phones that refuse the above. */
+    internal fun fdFromFile(bytes: ByteArray): ParcelFileDescriptor {
         val f = temp("bin")
-        f.writeBytes(bytes)
-        val pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
-        f.writeBytes(ByteArray(bytes.size)); f.delete() // the open handle still works; the file name is gone
-        return pfd
+        try {
+            f.writeBytes(bytes)
+            // Only the name is removed. Wiping the content here would wipe what the open handle reads.
+            return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        } finally { f.delete() }
     }
 }
 
@@ -80,7 +105,9 @@ object ImageTools {
         if (mimeHint == "image/gif") {
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(raw, 0, raw.size, o)
-            return ImportedImage(raw, "image/gif", o.outWidth, o.outHeight)
+            require(o.outWidth > 0 && o.outHeight > 0) { "That picture could not be read" }
+            // A copy, because the caller wipes what it read.
+            return ImportedImage(raw.copyOf(), "image/gif", o.outWidth, o.outHeight)
         }
         val rotation = runCatching { ExifInterface(raw.inputStream()).rotationDegrees }.getOrDefault(0)
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }

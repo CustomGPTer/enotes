@@ -155,8 +155,7 @@ fun TriesBanner(onSee: () -> Unit) {
     val model = LocalModel.current
     val c = LocalEN.current
     val s by model.settings.flow.collectAsState()
-    val count = remember(s.seenTries) { model.wrongTryCount() }
-    val n = count - s.seenTries
+    val n = remember(s.seenTries, s.seenTryTimes) { model.newTryCount() }
     if (n <= 0) return
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp).clip(RoundedCornerShape(18.dp)).background(c.danger.copy(alpha = 0.10f))
@@ -169,5 +168,66 @@ fun TriesBanner(onSee: () -> Unit) {
             Text("Tap to see when. If it wasn't you, change your ${if (model.lockType == "pin") "PIN" else "password"}.", color = c.muted, style = MaterialTheme.typography.bodySmall)
         }
         IconButton(onClick = { model.markTriesSeen() }) { Icon(androidx.compose.material.icons.Icons.Rounded.Close, "Dismiss", tint = c.muted) }
+    }
+}
+
+/** Cards on the home screen for things that need the user: a recovery code never written down, or files that won't open. */
+@Composable
+fun NotebookNotices() {
+    val model = LocalModel.current
+    val s by model.settings.flow.collectAsState()
+    val damaged by model.damaged.collectAsState()
+    var gate by remember { mutableStateOf(false) }
+    var make by remember { mutableStateOf(false) }
+    if (s.codeUnseen) NoticeCard("You have a recovery code you never confirmed", "Without it, a forgotten ${if (model.lockType == "pin") "PIN" else "password"} means losing your notes. Tap to make a new one.") { gate = true }
+    if (damaged > 0) NoticeCard("$damaged file${if (damaged == 1) "" else "s"} could not be opened", "Everything else is here. Nothing has been deleted: the damaged file${if (damaged == 1) " is" else "s are"} kept in case it can be repaired. If you have a backup from before, restoring it may bring ${if (damaged == 1) "it" else "them"} back.")
+    if (gate) AuthGate(onOk = { gate = false; make = true }, onCancel = { gate = false })
+    if (make) NewCodeDialog { make = false }
+}
+
+@Composable
+private fun NoticeCard(title: String, body: String, onClick: (() -> Unit)? = null) {
+    val c = LocalEN.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp).clip(RoundedCornerShape(18.dp)).background(c.danger.copy(alpha = 0.10f))
+        .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Rounded.Key, null, tint = c.danger, modifier = Modifier.size(22.dp))
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Text(title, color = c.text, style = MaterialTheme.typography.bodyMedium)
+            Text(body, color = c.muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** Makes a new recovery code and shows it once. The password must already have been checked. */
+@Composable
+fun NewCodeDialog(onDone: () -> Unit) {
+    val model = LocalModel.current
+    val c = LocalEN.current
+    var code by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { code = runCatching { model.newRecoveryCode() }.getOrNull(); failed = code == null }
+    if (failed) Dialog1("No new code was made", onDone, dismissText = "Close") { Text("The phone would not save it, so your old recovery code still works. Check there is free space, then try again.", color = c.muted) }
+    code?.let {
+        Dialog1("New recovery code", {}, "Done", { model.codeSeen(); onDone() }, confirmEnabled = saved, dismissText = "") {
+            Text("Your old code no longer works. Write this one down.", color = c.muted)
+            RecoveryCodeCard(it)
+            TickRow("I have written it down", saved) { v -> saved = v }
+        }
+    }
+}
+
+/** Shown over everything while the phone is refusing to save, because the last change is only in memory. */
+@Composable
+fun SaveProblemBar(modifier: Modifier = Modifier) {
+    val model = LocalModel.current
+    val c = LocalEN.current
+    val p by model.saveProblem.collectAsState()
+    if (p == uk.jj.enotes.data.SaveProblem.None) return
+    val lost = p == uk.jj.enotes.data.SaveProblem.LostOnLock
+    Row(modifier.fillMaxWidth().padding(12.dp).clip(RoundedCornerShape(18.dp)).background(c.dangerFill).padding(start = 16.dp, top = 6.dp, bottom = 6.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (lost) "Your last change could not be saved before ENotes locked. Check the phone has free space." else "Your last change isn't saved yet. The phone may be out of space. What was saved before is safe.",
+            color = c.onDanger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+        androidx.compose.material3.TextButton(onClick = { if (lost) model.dismissSaveProblem() else model.retrySaves() }) { Text(if (lost) "OK" else "Try again", color = c.onDanger) }
     }
 }

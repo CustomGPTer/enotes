@@ -153,27 +153,24 @@ fun DrawingScreen(noteId: String, attId: String?, markUp: String?, nav: Nav) {
         doc = d; ink = InkPages(d.pages.map { it.strokes }); startVersion = 0
     }
 
+    var stored by remember { mutableStateOf(attId != null) }
     fun save() {
         val d = doc ?: return; val k = ink ?: return
         val changed = k.version != startVersion
-        if (!changed && attId != null) return
+        if (!changed && stored) return
         if (k.isEmpty && attId == null && markUp == null) return
-        val out = d.copy(pages = d.pages.mapIndexed { i, p -> p.copy(strokes = k.pages.getOrElse(i) { emptyList() }) })
+        val out = d.copy(pages = k.pages.mapIndexed { i, s -> d.pages.getOrElse(i) { InkPage() }.copy(strokes = s) })
         val bytes = json.encodeToString(out).toByteArray()
         val first = out.pages.first()
         val att = Attachment(id = id, kind = AttKind.Drawing.code, name = if (markUp != null) noteName("Marked-up photo") else noteName("Drawing"),
             mime = "application/x-enotes-drawing", size = bytes.size.toLong(), w = PAGE_W.toInt(), h = first.h.toInt(), pages = out.pages.size)
-        startVersion = k.version
-        model.saveBlobLater(id, bytes) {
-            forgetThumbs(id)
-            val existing = model.note(noteId)?.attachments?.firstOrNull { it.id == id }
-            when {
-                existing != null -> model.updateAttachment(noteId, existing.copy(size = att.size, h = att.h, pages = att.pages))
-                markUp != null -> model.replaceAttachment(noteId, markUp, att)
-                else -> model.attachToNote(noteId, att)
-            }
-        }
+        startVersion = k.version; stored = true
+        forgetThumbs(id)
+        // The note is updated now, not when the file has been written, so it is right by the time the editor shows it again.
+        model.saveDrawing(noteId, att, bytes, markUp)
     }
+    fun close() { save(); nav.pop() }
+    androidx.activity.compose.BackHandler { close() }
     DisposableEffect(Unit) {
         val remove = model.onBeforeLock { save() }
         onDispose { remove(); save() }
@@ -181,18 +178,18 @@ fun DrawingScreen(noteId: String, attId: String?, markUp: String?, nav: Nav) {
 
     Column(Modifier.fillMaxSize().background(c.bg).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Done", tint = c.text) }
+            IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Done", tint = c.text) }
             Text(if (markUp != null) "Mark up photo" else "Drawing", style = MaterialTheme.typography.titleLarge, color = c.text, modifier = Modifier.weight(1f))
             if (zoom > 1.01f) Text("${(zoom * 100).toInt()}%", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 6.dp))
             if (markUp == null) Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = c.text) }
                 DropdownMenu(menu, { menu = false }, containerColor = c.card, shape = RoundedCornerShape(18.dp)) {
                     DropdownMenuItem(leadingIcon = { Icon(Icons.Rounded.AddBox, null, tint = c.muted) }, text = { Text("Add a page", color = c.text) }, onClick = {
-                        menu = false; doc = doc?.let { it.copy(pages = it.pages + InkPage()) }; ink?.let { it.pages.add(emptyList()); it.version++ }
+                        menu = false; ink?.addPage()
                     })
                     DropdownMenuItem(leadingIcon = { Icon(Icons.Rounded.GridOn, null, tint = c.muted) }, text = { Text("Paper style", color = c.text) }, onClick = { menu = false; paperDialog = true })
-                    if ((doc?.pages?.size ?: 0) > 1) DropdownMenuItem(leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = c.danger) }, text = { Text("Delete last page", color = c.danger) }, onClick = {
-                        menu = false; doc = doc?.let { it.copy(pages = it.pages.dropLast(1)) }; ink?.let { it.pages.removeAt(it.pages.size - 1); it.version++ }
+                    if ((ink?.pages?.size ?: 0) > 1) DropdownMenuItem(leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = c.danger) }, text = { Text("Delete last page", color = c.danger) }, onClick = {
+                        menu = false; ink?.removeLastPage()
                     })
                 }
             }
@@ -201,8 +198,8 @@ fun DrawingScreen(noteId: String, attId: String?, markUp: String?, nav: Nav) {
             val d = doc; val k = ink
             if (d == null || k == null) CircularProgressIndicator(color = c.accent, modifier = Modifier.align(Alignment.Center))
             else ZoomPages(list, h, zoom, { zoom = (zoom * it).coerceIn(1f, 4f) }) { pageW ->
-                itemsIndexed(d.pages) { i, page ->
-                    InkPage(i, k, tools, page.h, enabled = true,
+                items(k.pages.size) { i ->
+                    InkPage(i, k, tools, d.pages.getOrNull(i)?.h ?: uk.jj.enotes.ink.A4_H, enabled = true,
                         modifier = Modifier.requiredWidth(pageW).shadow(4.dp, RoundedCornerShape(6.dp)).clip(RoundedCornerShape(6.dp)).background(Color.White)) {
                         val b = if (i == 0) bg else null
                         if (b != null) drawImage(b.asImageBitmap(), dstSize = androidx.compose.ui.unit.IntSize(size.width.toInt(), size.height.toInt()))
@@ -258,6 +255,7 @@ fun PdfScreen(noteId: String, attId: String, nav: Nav) {
         val remove = model.onBeforeLock { saveInk() }
         onDispose { remove(); saveInk(); opened?.close() }
     }
+    androidx.activity.compose.BackHandler { saveInk(); nav.pop() }
     val app = ctx.applicationContext as ENotesApp
     val exportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         app.holdLock = false
@@ -273,17 +271,17 @@ fun PdfScreen(noteId: String, attId: String, nav: Nav) {
 
     Column(Modifier.fillMaxSize().background(c.bg).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.text) }
+            IconButton(onClick = { saveInk(); nav.pop() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = c.text) }
             Column(Modifier.weight(1f)) {
                 Text(a.name, style = MaterialTheme.typography.titleMedium, color = c.text, maxLines = 1)
                 Text("${a.pages} page${if (a.pages == 1) "" else "s"} · encrypted", style = MaterialTheme.typography.bodySmall, color = c.muted)
             }
             IconButton(onClick = { warn = true }) { Icon(Icons.Rounded.Download, "Save a copy with your writing", tint = c.text) }
-            Box(Modifier.padding(end = 6.dp).clip(RoundedCornerShape(14.dp)).background(if (annotate) c.accent else c.accentSoft)
+            Box(Modifier.padding(end = 6.dp).clip(RoundedCornerShape(14.dp)).background(if (annotate) c.accentFill else c.accentSoft)
                 .clickable { annotate = !annotate }.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (annotate) Icons.Rounded.Visibility else Icons.Rounded.Draw, null, tint = if (annotate) Color.White else c.accent, modifier = Modifier.height(18.dp))
-                    Text(if (annotate) " Read" else " Write", color = if (annotate) Color.White else c.accent, style = MaterialTheme.typography.labelLarge)
+                    Icon(if (annotate) Icons.Rounded.Visibility else Icons.Rounded.Draw, null, tint = if (annotate) c.onAccent else c.accent, modifier = Modifier.height(18.dp))
+                    Text(if (annotate) " Read" else " Write", color = if (annotate) c.onAccent else c.accent, style = MaterialTheme.typography.labelLarge)
                 }
             }
         }

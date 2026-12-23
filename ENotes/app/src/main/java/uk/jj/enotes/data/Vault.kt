@@ -45,7 +45,35 @@ data class VaultMeta(
 /** One wrong unlock try: when, how (password, PIN or recovery code), and the photo if one was taken. */
 class WrongTry(val id: String, val time: Long, val method: String, val photo: ByteArray?)
 
+/** Thrown before anything is replaced: some of what is in the backup cannot be opened. */
+class DamagedBackup(val count: Int) : Exception("$count item${if (count == 1) "" else "s"} in this backup ${if (count == 1) "is" else "are"} damaged")
+
 class Vault(private val dir: File, private val device: DeviceKey, private val kdf: KdfParams = KdfParams()) {
+    /** Moves a folder. Replaced in tests to check what happens when the phone refuses. */
+    internal var move: (File, File) -> Boolean = { a, b -> a.renameTo(b) }
+
+    private val stageDir get() = File(dir.parentFile, dir.name + "-restore")
+    private val oldDir get() = File(dir.parentFile, dir.name + "-old")
+
+    init { finishInterrupted() }
+
+    /**
+     * Tidies up if the phone stopped in the middle of a restore. The new notebook only counts once its folder is in
+     * place with its key file; until then the old one is put back.
+     */
+    private fun finishInterrupted() {
+        if (oldDir.exists()) {
+            if (exists()) erase(oldDir)
+            else if (File(oldDir, "meta.json").exists()) { dir.deleteRecursively(); move(oldDir, dir) }
+        }
+        if (stageDir.exists()) stageDir.deleteRecursively()
+    }
+
+    private fun erase(d: File) = d.walkBottomUp().forEach { f ->
+        if (f.isFile) runCatching { f.writeBytes(ByteArray(minOf(f.length(), 1L shl 20).toInt())) }
+        f.delete()
+    }
+
     private val metaFile get() = File(dir, "meta.json")
     private val notesDir get() = File(dir, "notes")
     private val foldersFile get() = File(dir, "folders.enc")
@@ -182,14 +210,14 @@ class Vault(private val dir: File, private val device: DeviceKey, private val kd
         return out
     }
 
+    /** When each logged try happened. */
+    fun wrongTryTimes(): List<Long> = triesDir.listFiles()?.filter { it.name.endsWith(".bin") }?.mapNotNull { it.name.substringBefore('-').toLongOrNull() } ?: emptyList()
+
     fun clearWrongTries() { triesDir.listFiles()?.forEach { runCatching { it.writeBytes(ByteArray(it.length().toInt())) }; it.delete() } }
 
     /** Deletes every note and key. Cannot be undone. */
     fun wipe() {
-        dir.walkBottomUp().forEach { f ->
-            if (f.isFile) runCatching { f.writeBytes(ByteArray(f.length().toInt().coerceAtMost(1 shl 20))) }
-            f.delete()
-        }
+        listOf(dir, stageDir, oldDir).forEach { erase(it) }
         device.delete()
     }
 
@@ -230,26 +258,30 @@ class Vault(private val dir: File, private val device: DeviceKey, private val kd
     /** Opens a backup in memory only, to check the password before anything is replaced. */
     fun checkBackup(input: InputStream, password: CharArray) {
         val (header, sealed) = readBackup(input)
-        val kek = Crypto.argon2id(Crypto.utf8(password), unb64(header.salt), KdfParams(header.m, header.t, header.p))
+        val kek = Crypto.argon2id(Crypto.utf8(password), unb64(header.salt), header.kdf())
         val mk = try { Crypto.open(kek, unb64(header.mkWrap), BACKUP_AAD) } finally { Crypto.wipe(kek) }
         try { Crypto.open(Crypto.hkdf(mk, "backup"), sealed, BACKUP_AAD) } finally { Crypto.wipe(mk) }
     }
 
     /**
-     * Replaces this phone's notes with a backup. Everything is unpacked into a separate folder first and only
+     * Replaces this phone's notes with a backup. Everything is unpacked and checked in a separate folder first and only
      * swapped in once it is complete, so a wrong password or a damaged file leaves the current notes untouched.
+     * [check] is called along the way and may throw to stop; after [onCommit] it is not called again.
+     * With [skipDamaged], anything in the backup that cannot be opened is left out instead of stopping the restore.
      * Returns the master key and a new recovery code.
      */
-    fun restoreBackup(input: InputStream, password: CharArray): Pair<ByteArray, String> {
+    fun restoreBackup(input: InputStream, password: CharArray, skipDamaged: Boolean = false, check: () -> Unit = {}, onCommit: () -> Unit = {}): Restored {
         val d = DataInputStream(input.buffered(1 shl 17))
         val (header, sealed) = readBackup(d)
         val lockType = header.lockType
-        val kek = Crypto.argon2id(Crypto.utf8(password), unb64(header.salt), KdfParams(header.m, header.t, header.p))
+        val kek = Crypto.argon2id(Crypto.utf8(password), unb64(header.salt), header.kdf())
         val mk = try { Crypto.open(kek, unb64(header.mkWrap), BACKUP_AAD) } finally { Crypto.wipe(kek) }
         val payload = json.decodeFromString<BackupPayload>(String(Crypto.open(Crypto.hkdf(mk, "backup"), sealed, BACKUP_AAD)))
-        val stage = File(dir.parentFile, dir.name + "-restore")
+        val stage = stageDir
+        val code: String
         stage.deleteRecursively()
         try {
+            check()
             val sNotes = File(stage, "notes").apply { mkdirs() }
             val sBlobs = File(stage, "blobs").apply { mkdirs() }
             payload.notes.forEach { (id, data) -> atomicWrite(File(sNotes, "${safeId(id)}.enc"), unb64(data)) }
@@ -261,6 +293,7 @@ class Vault(private val dir: File, private val device: DeviceKey, private val kd
                 while (true) {
                     val id = d.readUTF()
                     if (id.isEmpty()) break
+                    check()
                     val len = d.readLong()
                     require(len in 0..(8L shl 30)) { "Damaged backup file" }
                     File(sBlobs, "${safeId(id)}.enc").outputStream().buffered(1 shl 17).use { out ->
@@ -273,23 +306,46 @@ class Vault(private val dir: File, private val device: DeviceKey, private val kd
                     require(f.exists() && f.length() == len) { "The backup file is incomplete" }
                 }
             }
-            // Check every note opens before swapping anything.
-            Store(stage, mk.copyOf()).loadAll()
-        } catch (e: Exception) {
+            // Check that everything opens before swapping anything.
+            val s = Store(stage, mk.copyOf())
+            var damaged = 0
+            fun drop(f: File) { damaged++; f.delete() }
+            s.load().damaged.forEach { drop(it) }
+            runCatching { s.loadFolders() }.onFailure { drop(File(stage, "folders.enc")) }
+            runCatching { s.loadState() }.onFailure { drop(File(stage, "state.enc")) }
+            s.versionFiles().forEach { (id, f) -> check(); if (!s.versionsOpen(id)) drop(f) }
+            s.blobIds().forEach { id -> check(); if (!s.blobOpens(id)) drop(File(sBlobs, "$id.enc")) }
+            s.close()
+            if (damaged > 0 && !skipDamaged) throw DamagedBackup(damaged)
+            // The new key file goes in with everything else, so the swap below is all or nothing.
+            code = Crypto.newRecoveryCode()
+            val pw = wrapWithSecret(mk, Crypto.utf8(password), "pw")
+            val rc = wrapWithSecret(mk, Crypto.normaliseRecoveryCode(code).toByteArray(), "rc")
+            atomicWrite(File(stage, "meta.json"), json.encodeToString(VaultMeta(lockType = lockType, m = kdf.memoryKiB, t = kdf.iterations, p = kdf.parallelism,
+                pwSalt = b64(pw.first), pwWrap = b64(pw.second), rcSalt = b64(rc.first), rcWrap = b64(rc.second))).toByteArray())
+            check()
+        } catch (e: Throwable) {
             stage.deleteRecursively(); Crypto.wipe(mk); throw e
         }
-        val old = File(dir.parentFile, dir.name + "-old")
+        onCommit()
+        val old = oldDir
+        val hadNotes = dir.exists()
         old.deleteRecursively()
-        if (dir.exists()) dir.renameTo(old)
-        stage.renameTo(dir)
-        old.walkBottomUp().forEach { f -> if (f.isFile) runCatching { f.writeBytes(ByteArray(minOf(f.length(), 1L shl 20).toInt())) }; f.delete() }
-        val code = Crypto.newRecoveryCode()
-        val pw = wrapWithSecret(mk, Crypto.utf8(password), "pw")
-        val rc = wrapWithSecret(mk, Crypto.normaliseRecoveryCode(code).toByteArray(), "rc")
-        writeMeta(VaultMeta(lockType = lockType, m = kdf.memoryKiB, t = kdf.iterations, p = kdf.parallelism,
-            pwSalt = b64(pw.first), pwWrap = b64(pw.second), rcSalt = b64(rc.first), rcWrap = b64(rc.second)))
-        return mk to code
+        if (hadNotes && !move(dir, old)) {
+            stage.deleteRecursively(); Crypto.wipe(mk)
+            throw java.io.IOException("the phone would not let ENotes swap the notebook. Your notes have not been changed")
+        }
+        if (!move(stage, dir)) {
+            if (hadNotes) move(old, dir)
+            stage.deleteRecursively(); Crypto.wipe(mk)
+            throw java.io.IOException("the phone would not let ENotes swap the notebook. Your notes have been put back as they were")
+        }
+        erase(old)
+        return Restored(mk, code, header.created)
     }
+
+    /** The master key, the new recovery code, and when the backup was made. */
+    class Restored(val mk: ByteArray, val code: String, val made: Long)
 
     companion object {
         private val TRIES_AAD = "enotes-tries-key".toByteArray()
@@ -313,7 +369,15 @@ class Vault(private val dir: File, private val device: DeviceKey, private val kd
 }
 
 @Serializable
-data class BackupHeader(val v: Int = 1, val lockType: String = "password", val m: Int, val t: Int, val p: Int, val salt: String, val mkWrap: String, val created: Long = System.currentTimeMillis())
+data class BackupHeader(val v: Int = 1, val lockType: String = "password", val m: Int, val t: Int, val p: Int, val salt: String, val mkWrap: String, val created: Long = System.currentTimeMillis()) {
+    fun kdf() = safeKdf(m, t, p)
+}
+
+/** Settings read from a file. A damaged or hostile file must not be able to ask for gigabytes of memory. */
+fun safeKdf(m: Int, t: Int, p: Int): KdfParams {
+    require(m in 8..(1 shl 19) && t in 1..64 && p in 1..16) { "Damaged file" }
+    return KdfParams(m, t, p)
+}
 
 @Serializable
 data class BackupPayload(val notes: Map<String, String>, val folders: String? = null, val state: String? = null, val blobs: Map<String, Long> = emptyMap(), val versions: Map<String, String> = emptyMap())
@@ -324,12 +388,24 @@ class Store(private val dir: File, internal val mk: ByteArray) {
     private val metaKey = Crypto.hkdf(mk, "meta")
     private val notesDir = File(dir, "notes").apply { mkdirs() }
 
-    fun loadAll(): List<Note> = (notesDir.listFiles() ?: emptyArray())
-        .filter { it.name.endsWith(".enc") }
-        .map { f ->
+    /** The notes that open, and the files that don't. */
+    class Loaded(val notes: List<Note>, val damaged: List<File>)
+
+    /** Opens every note on its own, so one damaged file never hides the others. Damaged files are left where they are. */
+    fun load(): Loaded {
+        val good = ArrayList<Note>(); val bad = ArrayList<File>()
+        (notesDir.listFiles() ?: emptyArray()).filter { it.name.endsWith(".enc") }.forEach { f ->
             val id = f.name.removeSuffix(".enc")
-            json.decodeFromString<Note>(String(Crypto.open(noteKey, f.readBytes(), id.toByteArray())))
+            try { good += json.decodeFromString<Note>(String(Crypto.open(noteKey, f.readBytes(), id.toByteArray()))) } catch (e: Exception) { bad += f }
         }
+        return Loaded(good, bad)
+    }
+
+    /** Puts an unreadable file to one side, so saving a new one never overwrites it. */
+    fun setAside(name: String) { val f = File(dir, name); if (f.exists()) f.renameTo(File(dir, "$name.damaged")) }
+
+    /** True if the folder list was damaged, so some notes may have lost the folder whose lock covered them. */
+    fun foldersLost(): Boolean = File(dir, "folders.enc.damaged").exists()
 
     fun save(note: Note) {
         val id = Vault.safeId(note.id)
@@ -365,13 +441,23 @@ class Store(private val dir: File, internal val mk: ByteArray) {
     fun hasBlob(id: String) = blobFile(id).exists()
 
     /** Encrypts [input] into the attachment file [id]. Returns the plain size. */
-    fun putBlob(id: String, input: java.io.InputStream): Long {
-        val target = blobFile(id)
-        val tmp = File(blobsDir, target.name + ".tmp")
-        val n = tmp.outputStream().buffered(1 shl 17).use { out -> uk.jj.enotes.crypto.BlobCrypto.encrypt(blobKey, Vault.safeId(id), input, out).also { out.flush() } }
-        if (!tmp.renameTo(target)) { target.delete(); tmp.renameTo(target) }
+    fun putBlob(id: String, input: java.io.InputStream): Long = writeBlob(id) { input.copyTo(it, 1 shl 16) }
+
+    /** Encrypts whatever [block] writes into the attachment file [id]. The old file stays until the new one is complete. */
+    fun writeBlob(id: String, block: (java.io.OutputStream) -> Unit): Long {
+        var n = 0L
+        atomicWrite(blobFile(id)) { raw ->
+            val out = raw.buffered(1 shl 17)
+            val sealer = uk.jj.enotes.crypto.BlobCrypto.Sealer(blobKey, Vault.safeId(id), out)
+            block(sealer); sealer.finish(); out.flush(); n = sealer.total
+        }
         return n
     }
+
+    /** Size of the encrypted file, which is the same for the same content under any key. */
+    fun sealedSize(id: String): Long = blobFile(id).length()
+
+    fun blobOpens(id: String): Boolean = runCatching { readBlobTo(id, NoOutput) }.isSuccess
 
     fun putBlobBytes(id: String, bytes: ByteArray): Long = putBlob(id, bytes.inputStream())
 
@@ -392,6 +478,12 @@ class Store(private val dir: File, internal val mk: ByteArray) {
     private val versionsDir = File(dir, "versions").apply { mkdirs() }
     private fun versionFile(id: String) = File(versionsDir, "${Vault.safeId(id)}.enc")
 
+    fun versionFiles(): Map<String, File> = (versionsDir.listFiles() ?: emptyArray()).filter { it.name.endsWith(".enc") }.associateBy { it.name.removeSuffix(".enc") }
+
+    fun versionsOpen(id: String): Boolean = runCatching {
+        json.decodeFromString<List<NoteVersion>>(String(Crypto.open(versionKey, versionFile(id).readBytes(), id.toByteArray())))
+    }.isSuccess
+
     fun loadVersions(id: String): List<NoteVersion> {
         val f = versionFile(id); if (!f.exists()) return emptyList()
         return runCatching { json.decodeFromString<List<NoteVersion>>(String(Crypto.open(versionKey, f.readBytes(), id.toByteArray()))) }.getOrDefault(emptyList())
@@ -405,9 +497,19 @@ class Store(private val dir: File, internal val mk: ByteArray) {
     fun close() { Crypto.wipe(mk); Crypto.wipe(noteKey); Crypto.wipe(metaKey); Crypto.wipe(blobKey); Crypto.wipe(versionKey) }
 }
 
-fun atomicWrite(target: File, data: ByteArray) {
+private object NoOutput : java.io.OutputStream() {
+    override fun write(b: Int) {}
+    override fun write(b: ByteArray, off: Int, len: Int) {}
+}
+
+fun atomicWrite(target: File, data: ByteArray) = atomicWrite(target) { it.write(data) }
+
+/** Writes beside [target] and swaps it in when complete. If anything goes wrong it throws, and the old file is still there. */
+fun atomicWrite(target: File, block: (java.io.OutputStream) -> Unit) {
     target.parentFile?.mkdirs()
     val tmp = File(target.parentFile, target.name + ".tmp")
-    tmp.outputStream().use { it.write(data); it.fd.sync() }
-    if (!tmp.renameTo(target)) { target.delete(); tmp.renameTo(target) }
+    try {
+        tmp.outputStream().use { block(it); it.flush(); it.fd.sync() }
+        if (!tmp.renameTo(target)) throw java.io.IOException("Could not save ${target.name}")
+    } catch (e: Throwable) { tmp.delete(); throw e }
 }

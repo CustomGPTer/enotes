@@ -3,6 +3,8 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.enotes.ui
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -130,7 +132,7 @@ fun noteName(prefix: String) = prefix + " " + SimpleDateFormat("d MMM HH:mm", Lo
 
 /** Copies an attachment to a private temporary file and hands it to another app. */
 suspend fun shareOut(ctx: Context, model: AppModel, a: Attachment, open: Boolean) {
-    val f = PlainFiles.temp(a.name.substringAfterLast('.', "bin")).let { java.io.File(it.parentFile, safeName(a.name)) }
+    val f = PlainFiles.shared(safeName(a.name))
     withContext(Dispatchers.IO) { f.outputStream().use { model.readBlobTo(a.id, it) } }
     val uri = FileProvider.getUriForFile(ctx, "uk.jj.enotes.files", f)
     val intent = if (open) Intent(Intent.ACTION_VIEW).setDataAndType(uri, a.mime)
@@ -177,7 +179,8 @@ fun ImageScreen(noteId: String, attId: String, nav: Nav) {
     val cs = rememberCoroutineScope()
     val a = model.note(noteId)?.attachments?.firstOrNull { it.id == attId }
     if (a == null) { LaunchedEffect(Unit) { nav.pop() }; return }
-    val bmp by produceState<Bitmap?>(null, attId) { value = loadThumb(model, a, 2560) }
+    var broken by remember { mutableStateOf(false) }
+    val bmp by produceState<Bitmap?>(null, attId) { value = loadThumb(model, a, 2560); broken = value == null }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var warn by remember { mutableStateOf(false) }
@@ -195,7 +198,9 @@ fun ImageScreen(noteId: String, attId: String, nav: Nav) {
                 modifier = Modifier.fillMaxSize().transformable(state)
                     .pointerInput(Unit) { detectTapGestures(onDoubleTap = { if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f }, onTap = { chrome = !chrome }) }
                     .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y })
-        } ?: CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))
+        } ?: if (broken) Text("This photo can't be shown. Its file is damaged, or was saved empty by an earlier version of ENotes. If you still have the original, add it again.",
+            color = Color.White, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.align(Alignment.Center).padding(40.dp))
+        else CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))
         if (chrome) {
             Row(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.45f)).statusBarsPadding().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { nav.pop() }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = Color.White) }
@@ -262,7 +267,7 @@ fun AudioPlayerSheet(a: Attachment, onDismiss: () -> Unit, onDelete: () -> Unit,
     LaunchedEffect(playing) { while (playing) { pos = player?.currentPosition?.toLong() ?: 0; delay(100) } }
     DisposableEffect(Unit) { onDispose { player?.release(); player = null } }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.card) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 28.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp)) {
             Text(a.name, style = MaterialTheme.typography.titleMedium, color = c.text)
             Text("Voice recording · encrypted", style = MaterialTheme.typography.bodySmall, color = c.muted)
             err?.let { Note1(it, warn = true) }
@@ -277,10 +282,10 @@ fun AudioPlayerSheet(a: Attachment, onDismiss: () -> Unit, onDelete: () -> Unit,
                     speed = when (speed) { 1f -> 1.5f; 1.5f -> 2f; 2f -> 0.75f; else -> 1f }
                     player?.let { p -> runCatching { val was = p.isPlaying; p.playbackParams = p.playbackParams.setSpeed(speed); if (!was) p.pause() } }
                 }) { Text("${speed}x", color = c.accent) }
-                Box(Modifier.size(64.dp).clip(CircleShape).background(c.accent).clickable {
+                Box(Modifier.size(64.dp).clip(CircleShape).background(c.accentFill).clickable {
                     player?.let { p -> if (p.isPlaying) { p.pause(); playing = false } else { p.start(); playing = true } }
                 }, contentAlignment = Alignment.Center) {
-                    Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play", tint = Color.White, modifier = Modifier.size(34.dp))
+                    Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, if (playing) "Pause" else "Play", tint = c.onAccent, modifier = Modifier.size(34.dp))
                 }
                 Row {
                     IconButton(onClick = onSave) { Icon(Icons.Rounded.Download, "Save a copy", tint = c.text) }
@@ -291,25 +296,28 @@ fun AudioPlayerSheet(a: Attachment, onDismiss: () -> Unit, onDelete: () -> Unit,
     }
 }
 
-/** Records with the microphone. The temporary file is encrypted and wiped as soon as you stop. */
+/**
+ * Records with the microphone. The temporary file is encrypted and wiped as soon as you stop. If ENotes locks while
+ * recording, what there is so far is stopped and put in the note rather than thrown away.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RecorderSheet(onDismiss: () -> Unit, onSaved: (Attachment) -> Unit) {
+fun RecorderSheet(noteId: String, onDismiss: () -> Unit, onSaved: (Attachment) -> Unit) {
     val model = LocalModel.current
     val ctx = LocalContext.current
     val c = LocalEN.current
-    val cs = rememberCoroutineScope()
+    var refused by remember { mutableStateOf(false) }
     var allowed by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it; refused = !it }
     var rec by remember { mutableStateOf<MediaRecorder?>(null) }
     var file by remember { mutableStateOf<java.io.File?>(null) }
     var paused by remember { mutableStateOf(false) }
     var elapsed by remember { mutableLongStateOf(0L) }
-    var saving by remember { mutableStateOf(false) }
     val levels = remember { mutableStateListOf<Float>() }
     var err by remember { mutableStateOf<String?>(null) }
 
     fun start() {
+        err = null
         val f = PlainFiles.temp("m4a")
         runCatching {
             val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
@@ -320,25 +328,29 @@ fun RecorderSheet(onDismiss: () -> Unit, onSaved: (Attachment) -> Unit) {
             r.setOutputFile(f.absolutePath)
             r.prepare(); r.start()
             r
-        }.onSuccess { rec = it; file = f }.onFailure { f.delete(); err = "The microphone could not be started." }
+        }.onSuccess { rec = it; file = f }.onFailure { f.delete(); err = "The microphone could not be started. Another app may be using it." }
     }
 
-    fun finish(keep: Boolean) {
-        val r = rec ?: return
-        rec = null
-        runCatching { r.stop() }; r.release()
-        val f = file ?: return
-        if (!keep || elapsed < 500) { f.writeBytes(ByteArray(f.length().toInt())); f.delete(); onDismiss(); return }
-        saving = true
-        cs.launch {
-            val att = Attachment(kind = AttKind.Audio.code, name = noteName("Voice note"), mime = "audio/mp4", durationMs = elapsed)
-            val size = f.inputStream().use { model.putBlob(att.id, it) }
-            withContext(Dispatchers.IO) { f.writeBytes(ByteArray(f.length().toInt())); f.delete() }
-            onSaved(att.copy(size = size))
-        }
+    /** Stops, and returns the finished recording if it is worth keeping. Always leaves the microphone free. */
+    fun stop(keep: Boolean): Attachment? {
+        val r = rec; val f = file
+        rec = null; file = null
+        val ended = r != null && runCatching { r.stop() }.isSuccess
+        r?.release()
+        if (f == null) return null
+        if (!keep || !ended || elapsed < 500 || f.length() == 0L) { PlainFiles.wipe(f); return null }
+        val att = Attachment(kind = AttKind.Audio.code, name = noteName("Voice note"), mime = "audio/mp4", durationMs = elapsed, size = f.length())
+        model.putFileLater(att.id, PlainFiles.keep(f))
+        return att
+    }
+    fun discard() { stop(false); onDismiss() }
+    fun save() {
+        val long = elapsed >= 500
+        val att = stop(true)
+        if (att != null) onSaved(att) else if (long) { elapsed = 0; err = "That recording could not be saved." } else onDismiss()
     }
 
-    LaunchedEffect(allowed) { if (allowed && rec == null) start() else if (!allowed) ask.launch(android.Manifest.permission.RECORD_AUDIO) }
+    LaunchedEffect(allowed) { if (allowed && rec == null) start() else if (!allowed && !refused) ask.launch(android.Manifest.permission.RECORD_AUDIO) }
     LaunchedEffect(rec, paused) {
         var last = System.currentTimeMillis()
         while (rec != null && !paused) {
@@ -347,11 +359,14 @@ fun RecorderSheet(onDismiss: () -> Unit, onSaved: (Attachment) -> Unit) {
             levels.add(((rec?.maxAmplitude ?: 0) / 32767f).coerceIn(0.02f, 1f)); if (levels.size > 60) levels.removeAt(0)
         }
     }
-    DisposableEffect(Unit) { onDispose { if (rec != null) finish(false) } }
+    DisposableEffect(Unit) {
+        val remove = model.onBeforeLock { stop(true)?.let { model.attachToNote(noteId, it) } }
+        onDispose { remove(); stop(false) }
+    }
 
-    ModalBottomSheet(onDismissRequest = { finish(false); onDismiss() }, containerColor = c.card) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(if (!allowed) "Microphone needed" else if (paused) "Paused" else "Recording", style = MaterialTheme.typography.titleMedium, color = c.text)
+    ModalBottomSheet(onDismissRequest = { discard() }, containerColor = c.card) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(if (!allowed) "Microphone needed" else if (rec == null) "Not recording" else if (paused) "Paused" else "Recording", style = MaterialTheme.typography.titleMedium, color = c.text)
             Text(humanDuration(elapsed), style = MaterialTheme.typography.displaySmall, color = if (paused) c.muted else c.danger, modifier = Modifier.padding(top = 8.dp))
             Canvas(Modifier.fillMaxWidth().height(64.dp).padding(vertical = 8.dp)) {
                 val bw = size.width / 60f
@@ -363,11 +378,16 @@ fun RecorderSheet(onDismiss: () -> Unit, onSaved: (Attachment) -> Unit) {
             }
             err?.let { Note1(it, warn = true) }
             if (!allowed) Note1("Allow the microphone to record. Recordings are encrypted the moment you stop.")
+            if (rec == null) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { if (allowed) start() else ask.launch(android.Manifest.permission.RECORD_AUDIO) }) { Text("Try again", color = c.accent) }
+                if (!allowed) TextButton(onClick = {
+                    runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                }) { Text("Open Settings", color = c.accent) }
+            }
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { finish(false) }) { Icon(Icons.Rounded.Close, "Discard", tint = c.muted) }
-                if (saving) CircularProgressIndicator(color = c.accent) else
-                    Box(Modifier.size(72.dp).clip(CircleShape).background(c.danger).clickable(enabled = rec != null) { finish(true) }, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.Stop, "Stop and save", tint = Color.White, modifier = Modifier.size(36.dp))
+                IconButton(onClick = { discard() }) { Icon(Icons.Rounded.Close, "Discard", tint = c.muted) }
+                Box(Modifier.size(72.dp).clip(CircleShape).background(if (rec != null) c.dangerFill else c.danger.copy(alpha = 0.35f)).clickable(enabled = rec != null) { save() }, contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Stop, "Stop and save", tint = c.onDanger, modifier = Modifier.size(36.dp))
                     }
                 IconButton(onClick = {
                     rec?.let { r -> runCatching { if (paused) r.resume() else r.pause() }.onSuccess { paused = !paused } }
@@ -390,7 +410,7 @@ fun FileSheet(noteId: String, a: Attachment, nav: Nav, onDismiss: () -> Unit, on
     var msg by remember { mutableStateOf<String?>(null) }
     val save = SaveCopyLauncher(a) { ok -> msg = if (ok) "Saved a copy." else "Could not save." }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.card) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 24.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(bottom = 24.dp)) {
             Text(a.name, style = MaterialTheme.typography.titleMedium, color = c.text, modifier = Modifier.padding(horizontal = 12.dp))
             Text("${uk.jj.enotes.media.humanSize(a.size)} · encrypted inside ENotes", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
             msg?.let { Note1(it) }

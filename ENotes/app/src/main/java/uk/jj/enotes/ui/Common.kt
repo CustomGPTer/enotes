@@ -3,6 +3,13 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.enotes.ui
 
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -170,8 +177,8 @@ fun PrimaryButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifi
     Button(
         onClick = onClick, enabled = enabled, modifier = modifier.fillMaxWidth().height(54.dp),
         shape = RoundedCornerShape(18.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = if (danger) c.danger else c.accent, contentColor = Color.White,
-            disabledContainerColor = c.faint.copy(alpha = 0.35f), disabledContentColor = Color.White.copy(alpha = 0.8f)),
+        colors = ButtonDefaults.buttonColors(containerColor = if (danger) c.dangerFill else c.accentFill, contentColor = if (danger) c.onDanger else c.onAccent,
+            disabledContainerColor = c.faint.copy(alpha = 0.35f), disabledContentColor = c.muted),
     ) { Text(text, style = MaterialTheme.typography.labelLarge) }
 }
 
@@ -262,7 +269,7 @@ fun Dialog1(title: String, onDismiss: () -> Unit, confirm: String? = null, onCon
         containerColor = c.card,
         shape = RoundedCornerShape(26.dp),
         title = { Text(title, style = MaterialTheme.typography.titleLarge, color = c.text) },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp), content = content) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp), content = content) },
         confirmButton = {
             if (confirm != null) TextButton(onClick = { onConfirm?.invoke() }, enabled = confirmEnabled) {
                 Text(confirm, color = if (danger) c.danger else c.accent, fontWeight = FontWeight.SemiBold)
@@ -295,8 +302,9 @@ fun timelineGroup(t: Long, now: Long = System.currentTimeMillis()): String {
     val cal = Calendar.getInstance().apply { timeInMillis = now }
     fun startOfDay(c: Calendar) = (c.clone() as Calendar).apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }
     val today = startOfDay(cal).timeInMillis
-    val yesterday = today - 86_400_000L
-    val week = startOfDay(cal).apply { firstDayOfWeek = Calendar.MONDAY; set(Calendar.DAY_OF_WEEK, Calendar.MONDAY) }.timeInMillis.let { if (it > today) it - 7 * 86_400_000L else it }
+    // Counted in calendar days, not lots of 24 hours: the days the clocks change are 23 and 25 hours long.
+    val yesterday = startOfDay(cal).apply { add(Calendar.DAY_OF_YEAR, -1) }.timeInMillis
+    val week = startOfDay(cal).apply { while (get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) add(Calendar.DAY_OF_YEAR, -1) }.timeInMillis
     val month = startOfDay(cal).apply { set(Calendar.DAY_OF_MONTH, 1) }.timeInMillis
     val c = Calendar.getInstance().apply { timeInMillis = t }
     return when {
@@ -307,4 +315,31 @@ fun timelineGroup(t: Long, now: Long = System.currentTimeMillis()): String {
         c.get(Calendar.YEAR) == cal.get(Calendar.YEAR) -> SimpleDateFormat("MMMM", Locale.UK).format(Date(t))
         else -> c.get(Calendar.YEAR).toString()
     }
+}
+
+/** A set of colours to pick from. Wraps on narrow screens, and each one is named for screen readers. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+fun Swatches(colours: List<Int>, names: List<String>, selected: Int?, modifier: Modifier = Modifier, onPick: (Int) -> Unit) {
+    val c = LocalEN.current
+    androidx.compose.foundation.layout.FlowRow(modifier) {
+        colours.forEachIndexed { i, col ->
+            val fill = if (col == 0) c.card else Color(col).compositeOver(c.card)
+            val on = col == selected
+            Box(Modifier.size(44.dp).clip(CircleShape)
+                .selectable(on, role = Role.RadioButton) { onPick(col) }
+                .semantics { contentDescription = names.getOrElse(i) { "Colour ${i + 1}" } }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(32.dp).clip(CircleShape).background(fill).border(if (on) 3.dp else 1.dp, if (on) c.text else c.cardBorder, CircleShape), contentAlignment = Alignment.Center) {
+                    if (on) Icon(Icons.Rounded.Check, null, tint = readableOn(fill), modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+/** Asks for the password or fingerprint once, then opens every lock in [locks] and carries on. */
+@Composable
+fun UnlockFirst(locks: Collection<String>, onCancel: () -> Unit, then: () -> Unit) {
+    val model = LocalModel.current
+    AuthGate(onOk = { locks.forEach(model::markOpened); then() }, onCancel = onCancel)
 }
